@@ -29,9 +29,9 @@ import (
 )
 
 const (
-	uiClientID          = "epinio-ui"
-	oidcRedirectURIEnv  = "EPINIO_OIDC_REDIRECT_URI"
-	oidcRedirectPath    = "/api/v1/auth/oidc/callback"
+	uiClientID         = "epinio-ui"
+	oidcRedirectURIEnv = "EPINIO_OIDC_REDIRECT_URI"     //nolint:gosec // G101: env var name, not a credential
+	oidcRedirectPath   = "/api/v1/auth/oidc/callback" //nolint:gosec // G101: URL path constant, not a credential
 )
 
 // OIDCStart handles GET /api/v1/auth/oidc/start — Dex authorize URL + PKCE cookie, then redirect.

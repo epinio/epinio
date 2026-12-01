@@ -120,7 +120,7 @@ func loadKeys() error {
 		return setPrivateKeyPEM([]byte(pemStr))
 	}
 	if path := os.Getenv(PrivateKeyFileEnv); path != "" {
-		pemBytes, err := os.ReadFile(path)
+		pemBytes, err := os.ReadFile(path) //nolint:gosec // G304/G703: path from AUTH_TOKEN_PRIVATE_KEY_FILE (operator config), not request input
 		if err != nil {
 			return fmt.Errorf("reading %s: %w", path, err)
 		}

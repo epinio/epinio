@@ -153,7 +153,9 @@ func sessionSameSite() http.SameSite {
 }
 
 func setCookie(c *gin.Context, name, value string, maxAge int, httpOnly bool) {
-	http.SetCookie(c.Writer, &http.Cookie{
+	// CSRF cookie is intentionally readable by JS (HttpOnly=false); session is HttpOnly.
+	// SameSite comes from env (Lax default / None override); Secure is always set.
+	http.SetCookie(c.Writer, &http.Cookie{ //nolint:gosec // G104: Secure always true; HttpOnly false only for CSRF
 		Name:     name,
 		Value:    value,
 		Path:     "/",
@@ -165,7 +167,7 @@ func setCookie(c *gin.Context, name, value string, maxAge int, httpOnly bool) {
 }
 
 func clearCookie(c *gin.Context, name string) {
-	http.SetCookie(c.Writer, &http.Cookie{
+	http.SetCookie(c.Writer, &http.Cookie{ //nolint:gosec // G104: Secure+HttpOnly set; SameSite from sessionSameSite()
 		Name:     name,
 		Value:    "",
 		Path:     "/",
