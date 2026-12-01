@@ -16,17 +16,11 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"testing"
 
 	"github.com/epinio/epinio/internal/cli/settings"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
-
-func TestSettings(t *testing.T) {
-	RegisterFailHandler(Fail)
-	RunSpecs(t, "Settings Suite")
-}
 
 var _ = Describe("Settings Headers", func() {
 	var tmpFile string
