@@ -1,4 +1,4 @@
-// Copyright © 2021 - 2023 SUSE LLC
+// Copyright © 2021 - 2026 KRUMWARE LLC
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -52,6 +52,10 @@ func clearAuthSettings() (*settings.Settings, error) {
 	epinioSettings.Password = ""
 	epinioSettings.Certs = ""
 	epinioSettings.Token = settings.TokenSetting{}
+
+	// Logout must wipe credentials on disk even when EPINIO_PASSWORD /
+	// EPINIO_API_TOKEN are set; otherwise Save would restore the file's old secrets.
+	epinioSettings.ClearEnvCredentialOverrides()
 
 	return epinioSettings, nil
 }

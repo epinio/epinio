@@ -1,4 +1,4 @@
-// Copyright © 2021 - 2023 SUSE LLC
+// Copyright © 2021 - 2026 KRUMWARE LLC
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -81,6 +81,10 @@ func (c *EpinioClient) LoginOIDC(ctx context.Context, address string, trustCA, p
 	// Clear any previous regular login settings
 	updatedSettings.User = ""
 	updatedSettings.Password = ""
+
+	// OIDC login intentionally replaces credentials; do not keep file-backed
+	// secrets just because EPINIO_PASSWORD / EPINIO_API_TOKEN are set.
+	updatedSettings.ClearEnvCredentialOverrides()
 
 	// get the custom headers of the original client
 	customHeaders := c.API.Headers()
