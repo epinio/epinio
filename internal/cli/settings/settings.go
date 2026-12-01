@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -57,6 +58,11 @@ type Settings struct {
 	Certs     string       `mapstructure:"certs"`
 	Colors    bool         `mapstructure:"colors"`
 	AppChart  string       `mapstructure:"appchart"` // Current default app chart (name)
+
+	// Headers holds optional custom HTTP headers persisted from login (for
+	// example Proxy-Authorization behind an IAP). Cleared unless the user
+	// opts in with --remember-header.
+	Headers http.Header `mapstructure:"headers"`
 
 	Location string // Origin of data, file which was loaded
 
@@ -160,6 +166,10 @@ func LoadFrom(file string) (*Settings, error) {
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to unmarshal settings file")
 	}
+
+	// Viper lowercases map keys on read. Rebuild as a real http.Header so
+	// Header.Get/Set use canonical names (e.g. Proxy-Authorization).
+	cfg.Headers = normalizeHeaders(cfg.Headers)
 
 	cfg.v = v
 	cfg.filePassword = decodeFilePassword(filePassEncoded)
@@ -387,6 +397,7 @@ func (c *Settings) Save() error {
 	}
 	c.v.Set("certs", c.Certs)
 	c.v.Set("colors", c.Colors)
+	c.v.Set("headers", c.Headers)
 
 	c.log.Info("Saving", "to", c.v.ConfigFileUsed())
 
@@ -395,9 +406,22 @@ func (c *Settings) Save() error {
 		return errors.Wrapf(err, "failed to create settings dir '%s'", filepath.Dir(c.v.ConfigFileUsed()))
 	}
 
+	// On POSIX, keep the settings file owner-readable only: it can contain
+	// passwords, tokens, and optionally Proxy-Authorization headers.
+	// On Windows, os.Chmod cannot set Unix owner-only ACLs; it only toggles
+	// the read-only attribute. Rely on the user's profile directory ACLs there.
+	c.v.SetConfigPermissions(0600)
+
 	err = c.v.WriteConfig()
 	if err != nil {
 		return errors.Wrapf(err, "failed to write settings file '%s'", c.v.ConfigFileUsed())
+	}
+
+	if runtime.GOOS != "windows" {
+		// Ensure permissions even when WriteConfig truncates an existing file.
+		if err := os.Chmod(c.v.ConfigFileUsed(), 0600); err != nil {
+			return errors.Wrapf(err, "failed to set permissions on settings file '%s'", c.v.ConfigFileUsed())
+		}
 	}
 
 	c.log.Info("Saved", "value", c.String())
@@ -414,6 +438,19 @@ func (c *Settings) Save() error {
 
 func location() string {
 	return viper.GetString("settings-file")
+}
+
+func normalizeHeaders(headers http.Header) http.Header {
+	if len(headers) == 0 {
+		return nil
+	}
+	normalized := make(http.Header, len(headers))
+	for key, values := range headers {
+		for _, value := range values {
+			normalized.Add(key, value)
+		}
+	}
+	return normalized
 }
 
 // See also manifest/manifest.go

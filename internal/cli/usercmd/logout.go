@@ -52,6 +52,7 @@ func clearAuthSettings() (*settings.Settings, error) {
 	epinioSettings.Password = ""
 	epinioSettings.Certs = ""
 	epinioSettings.Token = settings.TokenSetting{}
+	epinioSettings.Headers = nil
 
 	// Logout must wipe credentials on disk even when EPINIO_PASSWORD /
 	// EPINIO_API_TOKEN are set; otherwise Save would restore the file's old secrets.

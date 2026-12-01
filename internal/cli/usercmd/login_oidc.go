@@ -31,7 +31,7 @@ import (
 
 // LoginOIDC implements the "public client" flow of dex:
 // https://dexidp.io/docs/custom-scopes-claims-clients/#public-clients
-func (c *EpinioClient) LoginOIDC(ctx context.Context, address string, trustCA, prompt bool) error {
+func (c *EpinioClient) LoginOIDC(ctx context.Context, address string, trustCA, prompt, rememberHeaders bool) error {
 	var err error
 
 	log := c.Log.WithName("Login")
@@ -88,6 +88,7 @@ func (c *EpinioClient) LoginOIDC(ctx context.Context, address string, trustCA, p
 
 	// get the custom headers of the original client
 	customHeaders := c.API.Headers()
+	headerResult := persistLoginHeaders(updatedSettings, customHeaders, rememberHeaders)
 
 	// verify that settings are valid
 	err = verifyCredentials(ctx, updatedSettings, customHeaders)
@@ -98,7 +99,11 @@ func (c *EpinioClient) LoginOIDC(ctx context.Context, address string, trustCA, p
 	c.ui.Success().Msg("Login successful")
 
 	err = updatedSettings.Save()
-	return errors.Wrap(err, "error saving new settings")
+	if err != nil {
+		return errors.Wrap(err, "error saving new settings")
+	}
+	reportHeaderPersistResult(c.ui, headerResult)
+	return nil
 }
 
 // generateToken implements the Oauth2 flow to generate an auth token
