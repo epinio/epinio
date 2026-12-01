@@ -14,6 +14,7 @@ package session_test
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
 
 	"github.com/epinio/epinio/helpers/authtoken"
 	"github.com/epinio/epinio/internal/auth/session"
@@ -62,6 +63,23 @@ var _ = Describe("Session cookies", func() {
 		Expect(err).ToNot(HaveOccurred())
 		Expect(claims.Username).To(Equal("admin"))
 		Expect(claims.CSRF).To(Equal(csrfCookie.Value))
+	})
+
+	It("honors EPINIO_SESSION_SAMESITE=none", func() {
+		DeferCleanup(os.Unsetenv, "EPINIO_SESSION_SAMESITE")
+		Expect(os.Setenv("EPINIO_SESSION_SAMESITE", "none")).To(Succeed())
+
+		c, w := newTestContext(http.MethodPost, "/api/v1/auth/login")
+		Expect(session.SetSessionCookies(c, "admin")).To(Succeed())
+
+		var sessionCookie *http.Cookie
+		for _, cookie := range w.Result().Cookies() {
+			if cookie.Name == session.SessionCookie {
+				sessionCookie = cookie
+			}
+		}
+		Expect(sessionCookie).ToNot(BeNil())
+		Expect(sessionCookie.SameSite).To(Equal(http.SameSiteNoneMode))
 	})
 
 	It("authenticates GET with session cookie and no CSRF header", func() {

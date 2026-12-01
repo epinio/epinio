@@ -17,10 +17,18 @@ import (
 	"net/http"
 	"net/http/httptest"
 
+	"github.com/epinio/epinio/helpers"
+	"github.com/epinio/epinio/helpers/kubernetes"
 	"github.com/epinio/epinio/internal/auth/session"
 	"github.com/gin-gonic/gin"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/spf13/viper"
+	"go.uber.org/zap"
+	"golang.org/x/crypto/bcrypt"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
 )
 
 func perform(method, path string, body []byte, setup func(*gin.Context)) *httptest.ResponseRecorder {
@@ -37,6 +45,8 @@ func perform(method, path string, body []byte, setup func(*gin.Context)) *httpte
 			Login(ctx)
 		case "/api/v1/auth/logout":
 			Logout(ctx)
+		case "/api/v1/auth/oidc/start":
+			OIDCStart(ctx)
 		case "/api/v1/auth/oidc/callback":
 			OIDCCallback(ctx)
 		}
@@ -66,6 +76,70 @@ var _ = Describe("Auth handlers", func() {
 		It("returns 400 when password is missing", func() {
 			w := perform(http.MethodPost, "/api/v1/auth/login", []byte(`{"username":"admin"}`), nil)
 			Expect(w.Code).To(Equal(http.StatusBadRequest))
+		})
+
+		Context("with a seeded user", func() {
+			const ns = "epinio-auth-handlers"
+			const password = "s3cret"
+
+			BeforeEach(func() {
+				helpers.Logger = zap.NewNop().Sugar()
+				viper.Set("namespace", ns)
+
+				hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.MinCost)
+				Expect(err).ToNot(HaveOccurred())
+
+				fakeClient := fake.NewSimpleClientset(&corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "ruser-admin",
+						Namespace: ns,
+						Labels: map[string]string{
+							kubernetes.EpinioAPISecretLabelKey: kubernetes.EpinioAPISecretLabelValue,
+						},
+						Annotations: map[string]string{
+							kubernetes.EpinioAPISecretRolesAnnotationKey: "admin",
+						},
+					},
+					Data: map[string][]byte{
+						"username": []byte("admin"),
+						"password": hash,
+					},
+				})
+				kubernetes.SetClusterMemo(&kubernetes.Cluster{Kubectl: fakeClient})
+				DeferCleanup(func() { kubernetes.SetClusterMemo(nil) })
+			})
+
+			It("returns 200 and sets session cookies on success", func() {
+				w := perform(http.MethodPost, "/api/v1/auth/login", []byte(`{"username":"admin","password":"s3cret"}`), nil)
+				Expect(w.Code).To(Equal(http.StatusOK))
+
+				var body map[string]string
+				Expect(json.Unmarshal(w.Body.Bytes(), &body)).To(Succeed())
+				Expect(body["user"]).To(Equal("admin"))
+
+				names := map[string]bool{}
+				for _, cookie := range w.Result().Cookies() {
+					names[cookie.Name] = true
+				}
+				Expect(names).To(HaveKey(session.SessionCookie))
+				Expect(names).To(HaveKey(session.CSRFCookie))
+			})
+
+			It("returns 401 for wrong password", func() {
+				w := perform(http.MethodPost, "/api/v1/auth/login", []byte(`{"username":"admin","password":"nope"}`), nil)
+				Expect(w.Code).To(Equal(http.StatusUnauthorized))
+			})
+		})
+	})
+
+	Describe("GET /api/v1/auth/oidc/start", func() {
+		It("returns 500 when oidc provider is unavailable", func() {
+			helpers.Logger = zap.NewNop().Sugar()
+			kubernetes.SetClusterMemo(&kubernetes.Cluster{Kubectl: fake.NewSimpleClientset()})
+			DeferCleanup(func() { kubernetes.SetClusterMemo(nil) })
+
+			w := perform(http.MethodGet, "/api/v1/auth/oidc/start", nil, nil)
+			Expect(w.Code).To(Equal(http.StatusInternalServerError))
 		})
 	})
 
