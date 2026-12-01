@@ -1,4 +1,4 @@
-// Copyright © 2021 - 2023 SUSE LLC
+// Copyright © 2021 - 2026 KRUMWARE LLC
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -137,13 +137,7 @@ func RunProxy(ctx context.Context, rw http.ResponseWriter, req *http.Request, de
 	httpClient := clientSetHTTP1.CoreV1().RESTClient().(*rest.RESTClient).Client
 
 	p := httputil.ReverseProxy{
-		Director: func(req *http.Request) {
-			req.URL = destination
-			req.Host = destination.Host
-			// let kube authentication work
-			delete(req.Header, "Cookie")
-			delete(req.Header, "Authorization")
-		},
+		Rewrite:       rewriteTo(destination),
 		Transport:     httpClient.Transport,
 		FlushInterval: time.Millisecond * 100,
 	}
@@ -151,6 +145,21 @@ func RunProxy(ctx context.Context, rw http.ResponseWriter, req *http.Request, de
 	p.ServeHTTP(rw, req) // nolint:gosec // reverse proxy for port-forward, target from cluster config
 
 	return nil
+}
+
+// rewriteTo sends a proxied request to exactly destination. It does not use
+// ProxyRequest.SetURL: that joins the inbound path and query onto the
+// target, which turns the kube exec URL into a path kube does not serve and
+// forwards the caller's authtoken to kube.
+func rewriteTo(destination *url.URL) func(*httputil.ProxyRequest) {
+	return func(pr *httputil.ProxyRequest) {
+		target := *destination
+		pr.Out.URL = &target
+		pr.Out.Host = target.Host
+		// let kube authentication work
+		delete(pr.Out.Header, "Cookie")
+		delete(pr.Out.Header, "Authorization")
+	}
 }
 
 type TCPProxy struct {

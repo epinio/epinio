@@ -1,4 +1,4 @@
-// Copyright © 2021 - 2023 SUSE LLC
+// Copyright © 2021 - 2026 KRUMWARE LLC
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -176,6 +176,11 @@ func Create(
 
 	u, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
 	if err != nil {
+		return err
+	}
+	// Typed AppSpec has no BuildStatus field yet; set it on the unstructured
+	// object so new apps start as "create" until stage/deploy overwrite it.
+	if err := unstructured.SetNestedField(u, models.AppBuildStatusCreate, "spec", "buildstatus"); err != nil {
 		return err
 	}
 	us := &unstructured.Unstructured{Object: u}
@@ -406,7 +411,12 @@ func loadEnrichmentData(
 	cluster *kubernetes.Cluster,
 	namespace string,
 	appNames []string,
-) (map[ConfigurationKey]AppData, map[string]metricsv1beta1.PodMetrics, map[ConfigurationKey]string, error) {
+) (
+	map[ConfigurationKey]AppData,
+	map[string]metricsv1beta1.PodMetrics,
+	map[ConfigurationKey]string,
+	error,
+) {
 	secrets, secretsError := cluster.Kubectl.CoreV1().Secrets(namespace).List(
 		ctx,
 		metav1.ListOptions{LabelSelector: "app.kubernetes.io/managed-by=epinio"},
@@ -520,15 +530,93 @@ func List(
 	return result, nil
 }
 
+// PageAppCRs returns the CR slice for the requested page and the total count.
+// Out-of-range pages yield an empty slice (no clamping), matching ListPaginated.
+func PageAppCRs(crs []unstructured.Unstructured, page, pageSize int) ([]unstructured.Unstructured, int) {
+	totalCount := len(crs)
+	if page < 1 {
+		page = 1
+	}
+	if pageSize < 1 {
+		pageSize = 25
+	}
+	start := (page - 1) * pageSize
+	if start >= totalCount {
+		return nil, totalCount
+	}
+	end := start + pageSize
+	if end > totalCount {
+		end = totalCount
+	}
+	return crs[start:end], totalCount
+}
+
+// AppsFromCRs enriches App CRs into full App models (cross-namespace safe).
+func AppsFromCRs(
+	ctx context.Context,
+	cluster *kubernetes.Cluster,
+	crs []unstructured.Unstructured,
+) (models.AppList, error) {
+	if len(crs) == 0 {
+		return models.AppList{}, nil
+	}
+
+	appAuxiliary, pageMetrics, configurationTypes, enrichError := loadEnrichmentData(ctx, cluster, "", nil)
+	if enrichError != nil {
+		return nil, enrichError
+	}
+
+	result := models.AppList{}
+	for _, appCR := range crs {
+		app, aggregateError := aggregate(
+			ctx,
+			cluster,
+			appCR,
+			appAuxiliary,
+			pageMetrics,
+			configurationTypes,
+		)
+		if aggregateError != nil {
+			return result, aggregateError
+		}
+		if app != nil {
+			result = append(result, *app)
+		}
+	}
+	return result, nil
+}
+
+// ListAppCRs returns App CRs in the given namespace, or across all namespaces
+// when namespace is empty.
+func ListAppCRs(
+	ctx context.Context,
+	cluster *kubernetes.Cluster,
+	namespace string,
+) ([]unstructured.Unstructured, error) {
+	appClient, clientError := cluster.ClientApp()
+	if clientError != nil {
+		return nil, clientError
+	}
+	appCRList, listError := appClient.Namespace(namespace).List(ctx, metav1.ListOptions{})
+	if listError != nil {
+		return nil, listError
+	}
+	return appCRList.Items, nil
+}
+
 // ListPaginated fetches only the apps for the requested page, scoping the expensive
 // Kubernetes queries (pods, ingresses, metrics, staging jobs) to just those app names.
 // Returns the paged app list and the total app count (for building pagination metadata).
+// filter selects deployed, undeployed, or all apps (see ListFilter).
 func ListPaginated(
 	ctx context.Context,
 	cluster *kubernetes.Cluster,
 	namespace string,
 	page, pageSize int,
 	search string,
+	filter ListFilter,
+	sortField string,
+	sortDesc bool,
 ) (models.AppList, int, error) {
 	appClient, clientError := cluster.ClientApp()
 	if clientError != nil {
@@ -543,19 +631,7 @@ func ListPaginated(
 		return nil, 0, listError
 	}
 
-	allCRs := appCRList.Items
-	if search != "" {
-		lower := strings.ToLower(search)
-		var matched []unstructured.Unstructured
-		for _, cr := range allCRs {
-			if strings.Contains(strings.ToLower(cr.GetName()), lower) {
-				matched = append(matched, cr)
-			}
-		}
-		allCRs = matched
-	}
-
-	totalCount := len(allCRs)
+	allCRs := filterAppCRs(appCRList.Items, search, filter)
 
 	if page < 1 {
 		page = 1
@@ -563,6 +639,50 @@ func ListPaginated(
 	if pageSize < 1 {
 		pageSize = 25
 	}
+
+	// Status / deploymentStatus need workload+staging data. Enrich all matching
+	// apps, sort the models, then page. Other fields sort CRs first so only the
+	// page pays enrichment cost.
+	if NeedsEnrichedAppSort(sortField) {
+		allNames := make([]string, 0, len(allCRs))
+		for _, cr := range allCRs {
+			allNames = append(allNames, cr.GetName())
+		}
+		appAuxiliary, pageMetrics, configurationTypes, enrichError := loadEnrichmentData(
+			ctx, cluster, namespace, allNames,
+		)
+		if enrichError != nil {
+			return nil, 0, enrichError
+		}
+
+		apps := models.AppList{}
+		for _, appCR := range allCRs {
+			app, aggregateError := aggregate(
+				ctx, cluster, appCR, appAuxiliary, pageMetrics, configurationTypes,
+			)
+			if aggregateError != nil {
+				return nil, 0, aggregateError
+			}
+			if app != nil {
+				apps = append(apps, *app)
+			}
+		}
+		SortApps(apps, sortField, sortDesc)
+		totalCount := len(apps)
+		start := (page - 1) * pageSize
+		if start >= totalCount {
+			return models.AppList{}, totalCount, nil
+		}
+		end := start + pageSize
+		if end > totalCount {
+			end = totalCount
+		}
+		return apps[start:end], totalCount, nil
+	}
+
+	SortAppCRs(allCRs, sortField, sortDesc)
+
+	totalCount := len(allCRs)
 	start := (page - 1) * pageSize
 	if start >= totalCount {
 		return models.AppList{}, totalCount, nil
@@ -618,12 +738,15 @@ type NamespaceAppsResult struct {
 // ListPaginatedByNamespace fetches the requested page of apps for every Epinio namespace.
 // All enrichment data is loaded in bulk cross-namespace calls (same as the original List),
 // then grouped and paginated in memory -- keeping total k8s API calls constant regardless
-// of namespace count.
+// of namespace count. filter selects deployed, undeployed, or all apps (see ListFilter).
 func ListPaginatedByNamespace(
 	ctx context.Context,
 	cluster *kubernetes.Cluster,
 	page, pageSize int,
 	search string,
+	filter ListFilter,
+	sortField string,
+	sortDesc bool,
 ) (map[string]NamespaceAppsResult, error) {
 	if page < 1 {
 		page = 1
@@ -651,41 +774,15 @@ func ListPaginatedByNamespace(
 		return nil, listError
 	}
 
-	// II. Group by namespace and apply optional search filter in memory.
+	// II. Group by namespace and apply search + buildstatus filter in memory.
 	nsCRs := make(map[string][]unstructured.Unstructured)
-	for _, cr := range allCRList.Items {
+	for _, cr := range filterAppCRs(allCRList.Items, search, filter) {
 		namespaceName := cr.GetNamespace()
-		if search != "" && !strings.Contains(strings.ToLower(cr.GetName()), strings.ToLower(search)) {
-			continue
-		}
 		nsCRs[namespaceName] = append(nsCRs[namespaceName], cr)
 	}
 
-	// III. Determine page slice per namespace in memory.
-	type nsSlice struct {
-		pageCRs    []unstructured.Unstructured
-		totalCount int
-	}
-	nsSlices := make(map[string]nsSlice, len(nsCRs))
-	for namespaceName, crs := range nsCRs {
-		totalCount := len(crs)
-		start := (page - 1) * pageSize
-		if start >= totalCount {
-			nsSlices[namespaceName] = nsSlice{pageCRs: nil, totalCount: totalCount}
-			continue
-		}
-		end := start + pageSize
-		if end > totalCount {
-			end = totalCount
-		}
-		nsSlices[namespaceName] = nsSlice{
-			pageCRs:    crs[start:end],
-			totalCount: totalCount,
-		}
-	}
-
-	// IV. Bulk-load all enrichment data cross-namespace, one k8s call per
-	// resource type.
+	// III. Bulk-load all enrichment data cross-namespace, one k8s call per
+	// resource type. Done before paging when status sorts need full models.
 	appAuxiliary, pageMetrics, configurationTypes, enrichError := loadEnrichmentData(
 		ctx,
 		cluster,
@@ -696,11 +793,57 @@ func ListPaginatedByNamespace(
 		return nil, enrichError
 	}
 
-	// V. Assemble final result per namespace.
-	result := make(map[string]NamespaceAppsResult, len(nsSlices))
-	for namespaceName, slice := range nsSlices {
+	result := make(map[string]NamespaceAppsResult, len(nsCRs))
+
+	if NeedsEnrichedAppSort(sortField) {
+		for namespaceName, crs := range nsCRs {
+			apps := models.AppList{}
+			for _, appCR := range crs {
+				app, aggregateError := aggregate(
+					ctx, cluster, appCR, appAuxiliary, pageMetrics, configurationTypes,
+				)
+				if aggregateError != nil {
+					return nil, aggregateError
+				}
+				if app != nil {
+					apps = append(apps, *app)
+				}
+			}
+			SortApps(apps, sortField, sortDesc)
+			totalCount := len(apps)
+			start := (page - 1) * pageSize
+			if start >= totalCount {
+				result[namespaceName] = NamespaceAppsResult{Items: nil, TotalItems: totalCount}
+				continue
+			}
+			end := start + pageSize
+			if end > totalCount {
+				end = totalCount
+			}
+			result[namespaceName] = NamespaceAppsResult{
+				Items:      apps[start:end],
+				TotalItems: totalCount,
+			}
+		}
+		return result, nil
+	}
+
+	// IV. Sort CRs, page, then assemble enriched models for the page only.
+	for namespaceName, crs := range nsCRs {
+		SortAppCRs(crs, sortField, sortDesc)
+		totalCount := len(crs)
+		start := (page - 1) * pageSize
+		if start >= totalCount {
+			result[namespaceName] = NamespaceAppsResult{Items: nil, TotalItems: totalCount}
+			continue
+		}
+		end := start + pageSize
+		if end > totalCount {
+			end = totalCount
+		}
+
 		appList := models.AppList{}
-		for _, appCR := range slice.pageCRs {
+		for _, appCR := range crs[start:end] {
 			app, aggregateError := aggregate(
 				ctx,
 				cluster,
@@ -718,7 +861,7 @@ func ListPaginatedByNamespace(
 		}
 		result[namespaceName] = NamespaceAppsResult{
 			Items:      appList,
-			TotalItems: slice.totalCount,
+			TotalItems: totalCount,
 		}
 	}
 
@@ -756,6 +899,10 @@ func Delete(
 	deletePVC bool,
 ) (*DeleteResult, error) {
 	result := &DeleteResult{}
+
+	// Stop any running operation first, so its runner does not stage or
+	// deploy into the resources being removed (or a recreated app).
+	Operations.Delete(appRef)
 
 	client, err := cluster.ClientApp()
 	if err != nil {
@@ -812,9 +959,8 @@ func Delete(
 
 	// Delete container image from registry if requested
 	if deleteImage && imageURL != "" {
-		err = deleteContainerImage(ctx, cluster, imageURL)
-		// A registry with deletes disabled keeps the image, as before.
-		if err != nil && !errors.Is(err, registry.ErrDeletionDisabled) {
+		err = DeleteContainerImage(ctx, cluster, imageURL)
+		if err != nil {
 			// Log the error but don't fail the deletion - the app is already deleted
 			log.Errorw("Failed to delete container image from registry", "error", err, "image", imageURL)
 		}
@@ -830,6 +976,15 @@ func Delete(
 			appRef.Namespace, appRef.Name, len(unstageResult.FailedBlobCleanups))
 		result.Warnings = append(result.Warnings, warning)
 		log.Info("warning: "+warning, "failedBlobs", unstageResult.FailedBlobCleanups)
+	}
+
+	// delete the persisted staging logs of the app
+	err = DeleteStagingLogs(ctx, cluster, appRef.Namespace, appRef.Name)
+	if err != nil {
+		warning := fmt.Sprintf("persisted staging logs of app %s/%s could not be deleted: %v",
+			appRef.Namespace, appRef.Name, err)
+		result.Warnings = append(result.Warnings, warning)
+		log.Info("warning: " + warning)
 	}
 
 	// delete staging PVC (the one that holds the "source" and "cache" workspaces)
@@ -861,8 +1016,8 @@ func Delete(
 	return result, nil
 }
 
-// deleteContainerImage deletes the container image from the registry
-func deleteContainerImage(
+// DeleteContainerImage deletes the container image from the registry
+func DeleteContainerImage(
 	ctx context.Context,
 	cluster *kubernetes.Cluster,
 	imageURL string,
@@ -1165,6 +1320,10 @@ func BlobUID(app *unstructured.Unstructured) (string, error) {
 // StagingDone with no workload is transitional (Helm/pods still spinning up),
 // not a failure — report deploying until a workload appears. Once the staging
 // Job is gone, use StageID and ImageURL to distinguish staging vs deploy failure.
+//
+// Exception: BuildStatus == "build" means the last completed action was an
+// intentional build-only (no deploy). That reports "built", not "created",
+// "deploying" or "deployment failed".
 func assignApplicationStatus(app *models.App, stagingCompletedAt *time.Time) {
 	if app.StagingStatus == models.ApplicationStagingActive {
 		app.Status = models.ApplicationStaging
@@ -1180,6 +1339,11 @@ func assignApplicationStatus(app *models.App, stagingCompletedAt *time.Time) {
 			}
 			return
 		case models.ApplicationStagingDone:
+			// Build-only: staged image stored, deploy not requested.
+			if app.BuildStatus == models.AppBuildStatusBuild {
+				app.Status = models.ApplicationBuilt
+				return
+			}
 			// Staging succeeded; workload not visible yet while instances are
 			// desired (deploy in progress / waiting on k8s). Keep a non-error
 			// transitional status so the UI does not flash "deployment failed".
@@ -1198,8 +1362,13 @@ func assignApplicationStatus(app *models.App, stagingCompletedAt *time.Time) {
 				return
 			}
 		default:
-			// Job gone (TTL/cleanup) but a stage was recorded → keep Error, not Created.
+			// Job gone (TTL/cleanup) but a stage was recorded → keep Error, not Created,
+			// unless this was an intentional build-only that never asked to deploy.
 			if app.StageID != "" && wantsInstances(app) {
+				if app.BuildStatus == models.AppBuildStatusBuild {
+					app.Status = models.ApplicationBuilt
+					return
+				}
 				app.Status = models.ApplicationError
 				if app.StatusMessage == "" {
 					if app.ImageURL != "" {
@@ -1294,6 +1463,21 @@ func ImageURL(app *unstructured.Unstructured) (string, error) {
 	return imageURL, nil
 }
 
+// BuiltImageURL returns the image produced by the last build (stage) of the
+// app, which may differ from the currently deployed ImageURL.
+func BuiltImageURL(app *unstructured.Unstructured) (string, error) {
+	imageURL, _, err := unstructured.NestedString(
+		app.UnstructuredContent(),
+		"spec",
+		"builtimageurl",
+	)
+	if err != nil {
+		return "", errors.New("builtimageurl should be string")
+	}
+
+	return imageURL, nil
+}
+
 /*
 BuilderURL returns the builder url of the currently running build, if one
 exists. It returns an empty string otherwise. The information is pulled out
@@ -1338,6 +1522,35 @@ func DockerfilePath(app *unstructured.Unstructured) (string, error) {
 	}
 
 	return path, nil
+}
+
+// SourcePath returns the buildpack source root path stored on the app resource.
+func SourcePath(app *unstructured.Unstructured) (string, error) {
+	path, _, err := unstructured.NestedString(
+		app.UnstructuredContent(),
+		"spec",
+		"sourcepath",
+	)
+	if err != nil {
+		return "", errors.New("sourcepath should be string")
+	}
+
+	return path, nil
+}
+
+// BuildStatus returns the "create"/"build"/"deployed" status stored on the
+// app resource, reflecting the last completed lifecycle step.
+func BuildStatus(app *unstructured.Unstructured) (string, error) {
+	status, _, err := unstructured.NestedString(
+		app.UnstructuredContent(),
+		"spec",
+		"buildstatus",
+	)
+	if err != nil {
+		return "", errors.New("buildstatus should be string")
+	}
+
+	return status, nil
 }
 
 // ErrBlobCleanupIncomplete is returned when blob cleanup could not complete
@@ -1789,7 +2002,8 @@ func makeAuxiliaryMap(secrets []v1.Secret) map[ConfigurationKey]AppData {
 // Aggregate is an internal helper for List. It merges the information from an
 // application resource and adjacent secrets, pods, metrics, etc. into a proper
 // application structure.
-func aggregate(ctx context.Context,
+func aggregate(
+	ctx context.Context,
 	cluster *kubernetes.Cluster,
 	appCR unstructured.Unstructured,
 	auxiliary map[ConfigurationKey]AppData,
@@ -1862,6 +2076,11 @@ func aggregate(ctx context.Context,
 		return nil, errors.Wrap(err, "finding the image url")
 	}
 
+	builtImageURL, err := BuiltImageURL(&appCR)
+	if err != nil {
+		return nil, errors.Wrap(err, "finding the built image url")
+	}
+
 	builderURL, err := BuilderURL(&appCR)
 	if err != nil {
 		return nil, errors.Wrap(err, "finding the builder url")
@@ -1875,6 +2094,16 @@ func aggregate(ctx context.Context,
 	dockerfilePath, err := DockerfilePath(&appCR)
 	if err != nil {
 		return nil, errors.Wrap(err, "finding the dockerfile path")
+	}
+
+	sourcePath, err := SourcePath(&appCR)
+	if err != nil {
+		return nil, errors.Wrap(err, "finding the source path")
+	}
+
+	buildStatus, err := BuildStatus(&appCR)
+	if err != nil {
+		return nil, errors.Wrap(err, "finding the build status")
 	}
 
 	settings, err := Settings(&appCR)
@@ -1907,9 +2136,12 @@ func aggregate(ctx context.Context,
 	app.StageID = stageID
 	app.BlobUID = blobUID
 	app.ImageURL = imageURL
+	app.BuiltImageURL = builtImageURL
+	app.BuildStatus = buildStatus
 	app.Staging.Builder = builderURL
 	app.Staging.BuildMode = buildMode
 	app.Staging.DockerfilePath = dockerfilePath
+	app.Staging.SourcePath = sourcePath
 
 	// IV. Assemble the deployment structure for active applications.
 
@@ -1936,42 +2168,184 @@ func aggregate(ctx context.Context,
 	return app, nil
 }
 
-// fetch is a helper for Lookup. It fetches all information about an application from the cluster.
-func loadEnvironmentData(
+// appResourceFields holds values read from the application CR.
+type appResourceFields struct {
+	desiredRoutes  []string
+	origin         models.ApplicationOrigin
+	chartName      string
+	stageID        string
+	blobUID        string
+	imageURL       string
+	builtImageURL  string
+	buildStatus    string
+	builderURL     string
+	buildMode      string
+	dockerfilePath string
+	sourcePath     string
+	settings       models.ChartValueSettings
+}
+
+// appClusterFields holds values loaded from adjacent cluster objects.
+type appClusterFields struct {
+	environment    models.EnvVariableMap
+	groupedEnv     models.EnvVariableGroupedResponse
+	instances      int32
+	configurations []string
+	boundConfigs   []models.BoundConfiguration
+	services       []string
+}
+
+func markAppFetchError(app *models.App, err error) error {
+	app.StatusMessage = err.Error()
+	app.Status = models.ApplicationError
+	return err
+}
+
+// loadAppResourceFields loads CR-backed fields via a table so fetch stays
+// under funlen without one-off nolint directives as new fields are added.
+func loadAppResourceFields(applicationCR *unstructured.Unstructured) (appResourceFields, error) {
+	var fields appResourceFields
+	loaders := []struct {
+		name string
+		fn   func() error
+	}{
+		{"desired routes", func() error {
+			var err error
+			fields.desiredRoutes, err = DesiredRoutes(applicationCR)
+			return err
+		}},
+		{"origin", func() error {
+			var err error
+			fields.origin, err = Origin(applicationCR)
+			return err
+		}},
+		{"app chart", func() error {
+			var err error
+			fields.chartName, err = AppChart(applicationCR)
+			return err
+		}},
+		{"the stage id", func() error {
+			var err error
+			fields.stageID, err = StageID(applicationCR)
+			return err
+		}},
+		{"the blob uid", func() error {
+			var err error
+			fields.blobUID, err = BlobUID(applicationCR)
+			return err
+		}},
+		{"the image url", func() error {
+			var err error
+			fields.imageURL, err = ImageURL(applicationCR)
+			return err
+		}},
+		{"the built image url", func() error {
+			var err error
+			fields.builtImageURL, err = BuiltImageURL(applicationCR)
+			return err
+		}},
+		{"the build status", func() error {
+			var err error
+			fields.buildStatus, err = BuildStatus(applicationCR)
+			return err
+		}},
+		{"the builder url", func() error {
+			var err error
+			fields.builderURL, err = BuilderURL(applicationCR)
+			return err
+		}},
+		{"the build mode", func() error {
+			var err error
+			fields.buildMode, err = BuildMode(applicationCR)
+			return err
+		}},
+		{"the dockerfile path", func() error {
+			var err error
+			fields.dockerfilePath, err = DockerfilePath(applicationCR)
+			return err
+		}},
+		{"the source path", func() error {
+			var err error
+			fields.sourcePath, err = SourcePath(applicationCR)
+			return err
+		}},
+		{"settings", func() error {
+			var err error
+			fields.settings, err = Settings(applicationCR)
+			return err
+		}},
+	}
+
+	for _, loader := range loaders {
+		if err := loader.fn(); err != nil {
+			return fields, errors.Wrap(err, "finding "+loader.name)
+		}
+	}
+	return fields, nil
+}
+
+func loadAppClusterFields(
 	ctx context.Context,
 	cluster *kubernetes.Cluster,
 	app *models.App,
-) (models.EnvVariableMap, models.EnvVariableGroupedResponse, error) {
+) (appClusterFields, error) {
+	var fields appClusterFields
+
 	environment, err := Environment(ctx, cluster, app.Meta)
 	if err != nil {
-		return nil, models.EnvVariableGroupedResponse{}, errors.Wrap(err, "finding env")
+		return fields, errors.Wrap(err, "finding env")
 	}
-
 	groupedEnv, err := GroupedEnvironment(ctx, cluster, app.Meta)
 	if err != nil {
-		return nil, models.EnvVariableGroupedResponse{}, errors.Wrap(err, "finding grouped env")
+		return fields, errors.Wrap(err, "finding grouped env")
+	}
+	instances, err := Scaling(ctx, cluster, app.Meta)
+	if err != nil {
+		return fields, errors.Wrap(err, "finding scaling")
+	}
+	// BoundConfigurationsFor wraps its own errors.
+	configurations, boundConfigs, err := BoundConfigurationsFor(
+		ctx,
+		cluster,
+		app.Meta,
+	)
+	if err != nil {
+		return fields, err
+	}
+	services, err := BoundServiceNames(ctx, cluster, app.Meta)
+	if err != nil {
+		return fields, errors.Wrap(err, "finding services")
 	}
 
-	return environment, groupedEnv, nil
+	fields.environment = environment
+	fields.groupedEnv = groupedEnv
+	fields.instances = instances
+	fields.configurations = configurations
+	fields.boundConfigs = boundConfigs
+	fields.services = services
+	return fields, nil
 }
 
-func loadStagingFields(applicationCR *unstructured.Unstructured) (string, string, string, error) {
-	builderURL, err := BuilderURL(applicationCR)
-	if err != nil {
-		return "", "", "", errors.Wrap(err, "finding the builder url")
-	}
-
-	buildMode, err := BuildMode(applicationCR)
-	if err != nil {
-		return "", "", "", errors.Wrap(err, "finding the build mode")
-	}
-
-	dockerfilePath, err := DockerfilePath(applicationCR)
-	if err != nil {
-		return "", "", "", errors.Wrap(err, "finding the dockerfile path")
-	}
-
-	return builderURL, buildMode, dockerfilePath, nil
+func applyFetchedAppFields(app *models.App, resource appResourceFields, clusterData appClusterFields) {
+	app.Configuration.Instances = &clusterData.instances
+	app.Configuration.Configurations = clusterData.configurations
+	app.Configuration.BoundConfigurations = clusterData.boundConfigs
+	app.Configuration.Environment = clusterData.environment
+	app.Configuration.EnvironmentGrouped = &clusterData.groupedEnv
+	app.Configuration.Services = clusterData.services
+	app.Configuration.Routes = resource.desiredRoutes
+	app.Configuration.AppChart = resource.chartName
+	app.Configuration.Settings = resource.settings
+	app.Origin = resource.origin
+	app.StageID = resource.stageID
+	app.BlobUID = resource.blobUID
+	app.ImageURL = resource.imageURL
+	app.BuiltImageURL = resource.builtImageURL
+	app.BuildStatus = resource.buildStatus
+	app.Staging.Builder = resource.builderURL
+	app.Staging.BuildMode = resource.buildMode
+	app.Staging.DockerfilePath = resource.dockerfilePath
+	app.Staging.SourcePath = resource.sourcePath
 }
 
 // fetch is a helper for Lookup. It fetches all information about an application from the cluster.
@@ -1989,142 +2363,32 @@ func fetch(ctx context.Context, cluster *kubernetes.Cluster, app *models.App) er
 		if apierrors.IsNotFound(err) {
 			return apierror.AppIsNotKnown("application resource is missing")
 		}
-
-		err = apierror.InternalError(err, "failed to get the application resource")
-		app.StatusMessage = err.Error()
-		app.Status = models.ApplicationError
-		return err
+		return markAppFetchError(app, apierror.InternalError(err, "failed to get the application resource"))
 	}
 
-	desiredRoutes, err := DesiredRoutes(applicationCR)
+	resourceFields, err := loadAppResourceFields(applicationCR)
 	if err != nil {
-		err = errors.Wrap(err, "finding desired routes")
-		app.StatusMessage = err.Error()
-		app.Status = models.ApplicationError
-		return err
+		return markAppFetchError(app, err)
 	}
 
-	origin, err := Origin(applicationCR)
+	clusterFields, err := loadAppClusterFields(ctx, cluster, app)
 	if err != nil {
-		err = errors.Wrap(err, "finding origin")
-		app.StatusMessage = err.Error()
-		app.Status = models.ApplicationError
-		return err
-	}
-
-	environment, groupedEnv, err := loadEnvironmentData(ctx, cluster, app)
-	if err != nil {
-		app.StatusMessage = err.Error()
-		app.Status = models.ApplicationError
-		return err
-	}
-
-	instances, err := Scaling(ctx, cluster, app.Meta)
-	if err != nil {
-		err = errors.Wrap(err, "finding scaling")
-		app.StatusMessage = err.Error()
-		app.Status = models.ApplicationError
-		return err
-	}
-
-	configurations, boundConfigurations, err := BoundConfigurationsFor(ctx, cluster, app.Meta)
-	if err != nil {
-		app.StatusMessage = err.Error()
-		app.Status = models.ApplicationError
-		return err
-	}
-
-	services, err := BoundServiceNames(ctx, cluster, app.Meta)
-	if err != nil {
-		err = errors.Wrap(err, "finding services")
-		app.StatusMessage = err.Error()
-		app.Status = models.ApplicationError
-		return err
-	}
-
-	chartName, err := AppChart(applicationCR)
-	if err != nil {
-		err = errors.Wrap(err, "finding app chart")
-		app.StatusMessage = err.Error()
-		app.Status = models.ApplicationError
-		return err
-	}
-
-	stageID, err := StageID(applicationCR)
-	if err != nil {
-		err = errors.Wrap(err, "finding the stage id")
-		app.StatusMessage = err.Error()
-		app.Status = models.ApplicationError
-		return err
-	}
-
-	blobUID, err := BlobUID(applicationCR)
-	if err != nil {
-		err = errors.Wrap(err, "finding the blob uid")
-		app.StatusMessage = err.Error()
-		app.Status = models.ApplicationError
-		return err
-	}
-
-	imageURL, err := ImageURL(applicationCR)
-	if err != nil {
-		err = errors.Wrap(err, "finding the image url")
-		app.StatusMessage = err.Error()
-		app.Status = models.ApplicationError
-		return err
-	}
-
-	builderURL, buildMode, dockerfilePath, err := loadStagingFields(applicationCR)
-	if err != nil {
-		app.StatusMessage = err.Error()
-		app.Status = models.ApplicationError
-		return err
-	}
-
-	settings, err := Settings(applicationCR)
-	if err != nil {
-		err = errors.Wrap(err, "finding settings")
-		app.StatusMessage = err.Error()
-		app.Status = models.ApplicationError
-		return err
+		return markAppFetchError(app, err)
 	}
 
 	app.Meta.CreatedAt = applicationCR.GetCreationTimestamp()
-
-	app.Configuration.Instances = &instances
-	app.Configuration.Configurations = configurations
-	app.Configuration.BoundConfigurations = boundConfigurations
-	app.Configuration.Environment = environment
-	app.Configuration.EnvironmentGrouped = &groupedEnv
-	app.Configuration.Services = services
-	app.Configuration.Routes = desiredRoutes
-	app.Configuration.AppChart = chartName
-	app.Configuration.Settings = settings
-	app.Origin = origin
-	app.StageID = stageID
-	app.BlobUID = blobUID
-	app.ImageURL = imageURL
-	app.Staging.Builder = builderURL
-	app.Staging.BuildMode = buildMode
-	app.Staging.DockerfilePath = dockerfilePath
+	applyFetchedAppFields(app, resourceFields, clusterFields)
 
 	// Check if app is active, and if yes, fill the associated parts.  May have to
 	// straighten the workload structure a bit further.
-
-	app.Workload, err = NewWorkload(cluster, app.Meta, instances).Get(ctx)
+	app.Workload, err = NewWorkload(cluster, app.Meta, clusterFields.instances).Get(ctx)
 	if err != nil {
-		err = errors.Wrap(err, "workload loading")
-		app.StatusMessage = err.Error()
-		app.Status = models.ApplicationError
-		return err
+		return markAppFetchError(app, errors.Wrap(err, "workload loading"))
 	}
 
 	staging, err := stagingStatus(ctx, cluster, app.Meta.Namespace, []string{app.Meta.Name})
 	if err != nil {
-		err = errors.Wrap(err, "staging app")
-		app.StatusMessage = err.Error()
-		app.Status = models.ApplicationError
-		return err
+		return markAppFetchError(app, errors.Wrap(err, "staging app"))
 	}
 
 	stagingJob := staging[EncodeConfigurationKey(app.Meta.Name, app.Meta.Namespace)]

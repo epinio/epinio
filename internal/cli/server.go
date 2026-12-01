@@ -1,4 +1,4 @@
-// Copyright © 2021 - 2023 SUSE LLC
+// Copyright © 2021 - 2026 KRUMWARE LLC
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -79,6 +79,13 @@ func init() {
 	checkErr(err)
 	err = viper.BindEnv("ingress-class-name", "INGRESS_CLASS_NAME")
 	checkErr(err)
+
+	flags.Bool("ingress-tls", true, "(INGRESS_TLS) When true, apps get per-route Certificate and ingress TLS. Set false when an external ingress/proxy terminates TLS.")
+	err = viper.BindPFlag("ingress-tls", flags.Lookup("ingress-tls"))
+	checkErr(err)
+	err = viper.BindEnv("ingress-tls", "INGRESS_TLS")
+	checkErr(err)
+	viper.SetDefault("ingress-tls", true)
 
 	flags.String("gateway-class-name", "", "(GATEWAY_CLASS_NAME) Name of the gateway class to use for apps. Leave empty to add no gatewayClassName to the gateway.")
 	err = viper.BindPFlag("gateway-class-name", flags.Lookup("gateway-class-name"))

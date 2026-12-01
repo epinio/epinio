@@ -1,4 +1,4 @@
-// Copyright © 2021 - 2023 SUSE LLC
+// Copyright © 2021 - 2026 KRUMWARE LLC
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -53,6 +53,8 @@ func FullIndex(c *gin.Context) apierror.APIErrors {
 		response.GetSearchParam(c),
 		getCatalogServiceParam(c),
 	)
+
+	sortServices(filteredServices, response.GetSortParams(c))
 
 	if page, pageSize, ok := response.GetPaginationParams(c, 1, 25); ok {
 		total := len(filteredServices)

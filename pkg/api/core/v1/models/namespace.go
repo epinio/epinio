@@ -1,4 +1,4 @@
-// Copyright © 2021 - 2023 SUSE LLC
+// Copyright © 2021 - 2026 KRUMWARE LLC
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -11,11 +11,12 @@
 
 package models
 
-// Namespace has all the namespace properties, i.e. name, app names, and configuration names
-// It is used in the CLI and API responses.
+// Namespace has all the namespace properties, i.e. name, app names, configuration
+// names, and service instance names. It is used in the CLI and API responses.
 type Namespace struct {
 	Meta           MetaLite `json:"meta,omitempty"`
 	Apps           []string `json:"apps,omitempty"`
+	Services       []string `json:"services,omitempty"`
 	Configurations []string `json:"configurations,omitempty"`
 }
 

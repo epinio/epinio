@@ -1,4 +1,4 @@
-// Copyright © 2021 - 2023 SUSE LLC
+// Copyright © 2021 - 2026 KRUMWARE LLC
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -37,7 +37,7 @@ func (c *EpinioClient) ChartDefaultSet(ctx context.Context, chartName string) er
 
 	// Save to settings
 	c.Settings.AppChart = chartName
-	err := c.Settings.Save()
+	err := c.Settings.SaveUnlessEnvOnly("EPINIO_APPCHART")
 	if err != nil {
 		return errors.Wrap(err, "failed to save settings")
 	}
