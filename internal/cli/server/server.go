@@ -62,6 +62,11 @@ func NewHandler() (*gin.Engine, error) {
 	// Use gin.New() instead of gin.Default() to avoid gin's default logger
 	// All logging is handled by zap via middleware.GinLogger
 	router := gin.New()
+	// Gin's default trusts every peer and honors client-supplied X-Forwarded-For.
+	// With an empty trusted-proxy list, ClientIP uses the connection remote addr.
+	if err := router.SetTrustedProxies([]string{}); err != nil {
+		return nil, errors.Wrap(err, "configuring trusted proxies")
+	}
 	router.HandleMethodNotAllowed = true
 	router.NoMethod(func(ctx *gin.Context) {
 		response.Error(ctx, apierrors.NewAPIError("Method not allowed", http.StatusMethodNotAllowed))
