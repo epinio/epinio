@@ -101,7 +101,6 @@ func (pc *OIDCProvider) AuthCodeURLWithPKCEAndState() (authCodeURL, codeVerifier
 
 	authCodeURL = pc.Config.Oauth2.AuthCodeURL(
 		state,
-		oauth2.SetAuthURLParam("code_verifier", verifier.Value),
 		oauth2.SetAuthURLParam("code_challenge", verifier.ChallengeS256()),
 		oauth2.SetAuthURLParam("code_challenge_method", "S256"),
 		oidc.Nonce(nonce),
