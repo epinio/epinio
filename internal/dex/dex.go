@@ -13,6 +13,7 @@ package dex
 
 import (
 	"context"
+	"net/url"
 	"strings"
 
 	"github.com/coreos/go-oidc/v3/oidc"
@@ -70,8 +71,20 @@ func NewOIDCProviderWithConfig(ctx context.Context, config Config) (*OIDCProvide
 		redirectURL = config.RedirectURL
 	}
 
+	// Discovery advertises issuer-based absolute URLs even when loaded via the
+	// in-cluster endpoint. Keep AuthURL external for the browser; use the
+	// cluster endpoint for TokenURL so server-side code exchange stays in-cluster.
+	oauthEndpoint := provider.Endpoint()
+	if config.Endpoint != nil && config.Issuer != "" {
+		issuerURL, err := url.Parse(config.Issuer)
+		if err == nil && config.Endpoint.Hostname() != "" &&
+			config.Endpoint.Hostname() != issuerURL.Hostname() {
+			oauthEndpoint.TokenURL = strings.TrimRight(config.Endpoint.String(), "/") + "/token"
+		}
+	}
+
 	config.Oauth2 = &oauth2.Config{
-		Endpoint:     provider.Endpoint(),
+		Endpoint:     oauthEndpoint,
 		ClientID:     config.ClientID,
 		ClientSecret: config.ClientSecret,
 		RedirectURL:  redirectURL,
