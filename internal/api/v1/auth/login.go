@@ -10,7 +10,7 @@
 // limitations under the License.
 
 // Package auth implements browser login/logout and OIDC start/callback
-// endpoints that issue session cookies (EPINIO-837).
+// endpoints that issue session cookies.
 package auth
 
 import (

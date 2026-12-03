@@ -10,7 +10,7 @@
 // limitations under the License.
 
 // Package session provides browser session and CSRF cookie helpers for the
-// Epinio API server (EPINIO-837).
+// Epinio API server.
 package session
 
 import (

@@ -117,7 +117,7 @@ func NewHandler() (*gin.Engine, error) {
 		apiv1.ErrorHandler(apiv1.Info),
 	)
 
-	// Browser auth endpoints (EPINIO-837) — outside the authenticated group.
+	// Browser auth endpoints — outside the authenticated group.
 	// Not listed in Routes/actions.yaml; RoleAuthorization does not apply.
 	router.POST("/api/v1/auth/login", apiauth.Login)
 	router.POST("/api/v1/auth/logout", apiauth.Logout)

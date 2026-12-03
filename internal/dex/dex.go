@@ -93,7 +93,7 @@ func (pc *OIDCProvider) AuthCodeURLWithPKCE() (string, string) {
 }
 
 // AuthCodeURLWithPKCEAndState is like AuthCodeURLWithPKCE but also returns the
-// OAuth state and nonce so the browser callback can verify them (EPINIO-837).
+// OAuth state and nonce so the browser callback can verify them.
 func (pc *OIDCProvider) AuthCodeURLWithPKCEAndState() (authCodeURL, codeVerifier, state, nonce string) {
 	state = uniuri.NewLen(32)
 	nonce = uniuri.NewLen(32)
