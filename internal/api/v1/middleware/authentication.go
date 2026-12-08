@@ -13,6 +13,7 @@ package middleware
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -23,7 +24,7 @@ import (
 	"github.com/epinio/epinio/internal/dex"
 	"github.com/epinio/epinio/internal/helmchart"
 	"github.com/gin-gonic/gin"
-	"github.com/pkg/errors"
+	pkgerrors "github.com/pkg/errors"
 	"golang.org/x/crypto/bcrypt"
 
 	apierrors "github.com/epinio/epinio/pkg/api/core/v1/errors"
@@ -80,6 +81,12 @@ func Authentication(ctx *gin.Context) {
 	ctx.Request = ctx.Request.Clone(newCtx)
 }
 
+// basicAuthUnauthorized is the single failure response for basic auth so callers
+// cannot distinguish unknown usernames from bad passwords.
+func basicAuthUnauthorized() apierrors.APIErrors {
+	return apierrors.NewAPIError("wrong user or password", http.StatusUnauthorized)
+}
+
 // basicAuthentication performs the Basic Authentication
 func basicAuthentication(ctx *gin.Context, authService *auth.AuthService) (auth.User, apierrors.APIErrors) {
 	logger := requestctx.Logger(ctx.Request.Context()).With("component", "basicAuthentication")
@@ -93,13 +100,30 @@ func basicAuthentication(ctx *gin.Context, authService *auth.AuthService) (auth.
 
 	user, err := authService.GetUserByUsername(ctx, username)
 	if err != nil {
-		return auth.User{}, apierrors.NewAPIError(err.Error(), http.StatusUnauthorized)
+		// Only "user not found" is a credential failure. Infra / conflict errors
+		// must not look like bad passwords or feed the auth throttle.
+		// Use a fixed client message — InternalError(err) would leak kube details.
+		if !errors.Is(err, auth.ErrUserNotFound) {
+			logger.Errorw("user lookup failed", "username", username, "error", err)
+			return auth.User{}, apierrors.NewInternalError("user lookup failed")
+		}
+
+		// Equalize timing with the known-user failure path.
+		_ = bcrypt.CompareHashAndPassword(auth.DummyPasswordHash(), []byte(password))
+		auth.BasicAuthFailures.Failure(username)
+		auth.BasicAuthFailures.ApplyBackoff(username)
+		return auth.User{}, basicAuthUnauthorized()
 	}
 
 	err = bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(password))
 	if err != nil {
-		return auth.User{}, apierrors.NewAPIError("wrong user or password", http.StatusUnauthorized)
+		auth.BasicAuthFailures.Failure(username)
+		auth.BasicAuthFailures.ApplyBackoff(username)
+		return auth.User{}, basicAuthUnauthorized()
 	}
+
+	// Correct credentials always succeed, even if the username was recently throttled.
+	auth.BasicAuthFailures.Success(username)
 
 	// if user has roles return
 	if len(user.Roles) > 0 {
@@ -132,7 +156,7 @@ func oidcAuthentication(ctx *gin.Context) (auth.User, apierrors.APIErrors) {
 
 	idToken, err := oidcProvider.Verify(ctx, token)
 	if err != nil {
-		return auth.User{}, apierrors.NewAPIError(errors.Wrap(err, "token verification failed").Error(), http.StatusUnauthorized)
+		return auth.User{}, apierrors.NewAPIError(pkgerrors.Wrap(err, "token verification failed").Error(), http.StatusUnauthorized)
 	}
 
 	var claims struct {
@@ -143,7 +167,7 @@ func oidcAuthentication(ctx *gin.Context) (auth.User, apierrors.APIErrors) {
 		} `json:"federated_claims"`
 	}
 	if err := idToken.Claims(&claims); err != nil {
-		return auth.User{}, apierrors.NewAPIError(errors.Wrap(err, "error parsing claims").Error(), http.StatusUnauthorized)
+		return auth.User{}, apierrors.NewAPIError(pkgerrors.Wrap(err, "error parsing claims").Error(), http.StatusUnauthorized)
 	}
 
 	roles := getRolesFromProviderGroups(ctx.Request.Context(), oidcProvider, claims.FederatedClaims.ConnectorID, claims.Groups)
@@ -168,22 +192,22 @@ func getOIDCProvider(ctx context.Context) (*dex.OIDCProvider, error) {
 
 	cluster, err := kubernetes.GetCluster(ctx)
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to get access to a kube client")
+		return nil, pkgerrors.Wrap(err, "failed to get access to a kube client")
 	}
 
 	secret, err := cluster.GetSecret(ctx, helmchart.Namespace(), "dex-config")
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to get dex-config secret")
+		return nil, pkgerrors.Wrap(err, "failed to get dex-config secret")
 	}
 
 	config, err := dex.NewConfigFromSecretData("epinio-api", secret.Data)
 	if err != nil {
-		return nil, errors.Wrap(err, "parsing the issuer URL")
+		return nil, pkgerrors.Wrap(err, "parsing the issuer URL")
 	}
 
 	oidcProvider, err := dex.NewOIDCProviderWithConfig(ctx, config)
 	if err != nil {
-		return nil, errors.Wrap(err, "constructing dexProviderConfig")
+		return nil, pkgerrors.Wrap(err, "constructing dexProviderConfig")
 	}
 
 	return oidcProvider, nil
@@ -244,7 +268,7 @@ func getOrCreateUserByEmail(ctx context.Context, email string, userRoles auth.Ro
 
 	authService, err := auth.NewAuthServiceFromContext(ctx)
 	if err != nil {
-		return user, errors.Wrap(err, "couldn't create auth service from context")
+		return user, pkgerrors.Wrap(err, "couldn't create auth service from context")
 	}
 
 	defaultRole, foundDefault := auth.EpinioRoles.Default()
@@ -253,7 +277,7 @@ func getOrCreateUserByEmail(ctx context.Context, email string, userRoles auth.Ro
 	if err != nil {
 		// something bad happened
 		if err != auth.ErrUserNotFound {
-			return user, errors.Wrap(err, "couldn't get user")
+			return user, pkgerrors.Wrap(err, "couldn't get user")
 		}
 
 		// user not found, create a new one
@@ -267,7 +291,7 @@ func getOrCreateUserByEmail(ctx context.Context, email string, userRoles auth.Ro
 		user.Roles = userRoles
 		user, err = authService.SaveUser(ctx, user)
 		if err != nil {
-			return user, errors.Wrap(err, "couldn't create user")
+			return user, pkgerrors.Wrap(err, "couldn't create user")
 		}
 		return user, nil
 	}
