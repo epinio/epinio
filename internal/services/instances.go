@@ -1,4 +1,4 @@
-// Copyright © 2021 - 2023 SUSE LLC
+// Copyright © 2021 - 2026 KRUMWARE LLC
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -29,9 +29,10 @@ import (
 	v1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/util/retry"
 
-	"helm.sh/helm/v3/pkg/chartutil"
-	helmdriver "helm.sh/helm/v3/pkg/storage/driver"
-	"helm.sh/helm/v3/pkg/strvals"
+	chartcommon "helm.sh/helm/v4/pkg/chart/common"
+	commonutil "helm.sh/helm/v4/pkg/chart/common/util"
+	helmdriver "helm.sh/helm/v4/pkg/storage/driver"
+	"helm.sh/helm/v4/pkg/strvals"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -304,6 +305,48 @@ func (s *ServiceClient) CatalogServicesInUse(ctx context.Context) (map[string]bo
 	return result, nil
 }
 
+// ListRefs returns the name and namespace of every Epinio Service instance in
+// the namespace, or in all namespaces when it is blank. Unlike list it reads
+// the labeled instance secrets only: no catalog lookup and no helm status
+// fan-out, so it costs a single API call however many instances exist.
+func ListRefs(
+	ctx context.Context,
+	cluster *kubernetes.Cluster,
+	namespace string,
+) ([]models.Meta, error) {
+	listOpts := metav1.ListOptions{
+		LabelSelector: fmt.Sprintf(
+			"%s,%s",
+			ServiceNameLabelKey,
+			CatalogServiceLabelKey,
+		),
+	}
+
+	secrets, err := cluster.Kubectl.CoreV1().Secrets(namespace).List(
+		ctx,
+		listOpts,
+	)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return []models.Meta{}, nil
+		}
+		return nil, errors.Wrap(err, "listing service instance refs")
+	}
+
+	refs := make([]models.Meta, 0, len(secrets.Items))
+	for _, secret := range secrets.Items {
+		// The label carries the user-facing name; the secret's own name is
+		// the generated resource name (see serviceResourceName).
+		refs = append(refs, models.Meta{
+			Name:      secret.GetLabels()[ServiceNameLabelKey],
+			Namespace: secret.Namespace,
+			CreatedAt: secret.GetCreationTimestamp(),
+		})
+	}
+
+	return refs, nil
+}
+
 // ListInNamespace will return all the Epinio Services available in the specified namespace
 func (s *ServiceClient) ListInNamespace(ctx context.Context, namespace string) (models.ServiceList, error) {
 	return s.list(ctx, namespace, nil)
@@ -445,34 +488,71 @@ func NewServiceStatusFromHelmRelease(status helm.ReleaseStatus) models.ServiceSt
 
 // UpdateService modifies an existing service as per the instructions and writes
 // the result back to the resource.
-func (s *ServiceClient) UpdateService(ctx context.Context, cluster *kubernetes.Cluster, service *models.Service,
-	changes models.ServiceUpdateRequest, hook helm.PostDeployFunction) error {
+func (s *ServiceClient) UpdateService(
+	ctx context.Context,
+	cluster *kubernetes.Cluster,
+	service *models.Service,
+	changes models.ServiceUpdateRequest,
+	hook helm.PostDeployFunction,
+) error {
 
 	// Update the secret first. As part of that we get the updated settings as well.
+	newSettings, err := updateSettings(
+		ctx,
+		cluster.Kubectl.CoreV1().Secrets(service.Meta.Namespace),
+		serviceResourceName(service.Meta.Name),
+		changes,
+	)
+	if err != nil {
+		return err
+	}
 
+	catalogService, err := s.GetCatalogService(ctx, service.CatalogService)
+	if err != nil {
+		return err
+	}
+
+	err = s.DeployOrUpdate(
+		ctx,
+		service.Meta.Namespace,
+		service.Meta.Name,
+		changes.Wait,
+		newSettings,
+		catalogService,
+		hook,
+	)
+
+	return errors.Wrap(err, "error deploying service helm chart")
+
+}
+
+// updateSettings applies the changes to the settings stored in the service's
+// secret, writes them back, and returns the full set of settings after the
+// change. The helm release is redeployed from these, so they must include the
+// settings the change did not touch.
+func updateSettings(
+	ctx context.Context,
+	secrets v1.SecretInterface,
+	secretName string,
+	changes models.ServiceUpdateRequest,
+) (models.ChartValueSettings, error) {
 	var newSettings models.ChartValueSettings
-	serviceSecretName := serviceResourceName(service.Meta.Name)
 
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		serviceSecret, err := cluster.GetSecret(ctx, service.Meta.Namespace, serviceSecretName)
+		serviceSecret, err := secrets.Get(ctx, secretName, metav1.GetOptions{})
 		if err != nil {
 			return err
 		}
 
-		// ATTENTION: This code does not fall back to heuristic extraction from the helm
-		// release of the service as `Get` does.
-
 		// Read existing settings
 		settings := models.ChartValueSettings{}
 
-		if serviceSecret.Data != nil {
-			yamlSettings, ok := serviceSecret.Data["settings"]
-			if ok {
-				// Found the exact settings in the K secret representing the E service
-				err := yaml.Unmarshal(yamlSettings, &settings)
-				if err != nil {
-					return errors.Wrap(err, "failed to unmarshall the settings")
-				}
+		yamlSettings, ok := serviceSecret.Data["settings"]
+		if ok {
+			// Found the exact settings in the K secret of the E service
+			err := yaml.Unmarshal(yamlSettings, &settings)
+			if err != nil {
+				return errors.Wrap(err, "failed to unmarshall the settings")
 			}
 		}
 
@@ -496,30 +576,20 @@ func (s *ServiceClient) UpdateService(ctx context.Context, cluster *kubernetes.C
 
 		serviceSecret.Data["settings"] = yaml
 
-		_, err = cluster.Kubectl.CoreV1().Secrets(service.Namespace()).Update(
-			ctx, serviceSecret, metav1.UpdateOptions{})
+		_, err = secrets.Update(ctx, serviceSecret, metav1.UpdateOptions{})
 		if err != nil {
-			// publish to calling scope
-			newSettings = settings
+			return err
 		}
 
-		return err
+		newSettings = settings
+
+		return nil
 	})
-
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	catalogService, err := s.GetCatalogService(ctx, service.CatalogService)
-	if err != nil {
-		return err
-	}
-
-	err = s.DeployOrUpdate(ctx, service.Meta.Namespace, service.Meta.Name, changes.Wait,
-		newSettings, catalogService, hook)
-
-	return errors.Wrap(err, "error deploying service helm chart")
-
+	return newSettings, nil
 }
 
 // ReplaceService replaces an existing service
@@ -616,13 +686,13 @@ func (s *ServiceClient) DeployOrUpdate(
 	}
 
 	// Ingest the service class YAML data into a proper values table
-	classValues, err := chartutil.ReadValues([]byte(catalogService.Values + epinioValues))
+	classValues, err := chartcommon.ReadValues([]byte(catalogService.Values + epinioValues))
 	if err != nil {
 		return errors.Wrap(err, "failed to read service class values")
 	}
 
 	// Create proper values table from the --chart-value option data
-	userValues := chartutil.Values{}
+	userValues := chartcommon.Values{}
 	for key, value := range settings {
 		err := strvals.ParseInto(key+"="+value, userValues)
 		if err != nil {
@@ -641,7 +711,7 @@ func (s *ServiceClient) DeployOrUpdate(
 	// ATTENTION: This priority order is reversed from what is said in the application CRD PR.
 	// FIX:       application CRD PR to match here.
 
-	values, err := chartutil.Values(chartutil.CoalesceTables(classValues, userValues)).YAML()
+	values, err := chartcommon.Values(commonutil.CoalesceTables(classValues, userValues)).YAML()
 	if err != nil {
 		return errors.Wrap(err, "failed to merge class and user values")
 	}
@@ -726,7 +796,7 @@ func setServiceStatusAndCustomValues(service *models.Service,
 
 	if len(settings) > 0 {
 		customized := models.ChartValueSettings{}
-		configValues := chartutil.Values(serviceRelease.Config)
+		configValues := chartcommon.Values(serviceRelease.Config)
 
 		for key := range settings {
 			value, err := getValue(configValues, key, true)
@@ -762,7 +832,7 @@ func setServiceStatusAndCustomValues(service *models.Service,
 	return nil
 }
 
-func getValue(values chartutil.Values, key string, maybetable bool) (string, error) {
+func getValue(values chartcommon.Values, key string, maybetable bool) (string, error) {
 	value, err := values.PathValue(key)
 	if err == nil {
 		data, err := json.Marshal(value)

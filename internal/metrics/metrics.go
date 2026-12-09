@@ -1,4 +1,4 @@
-// Copyright © 2021 - 2023 SUSE LLC
+// Copyright © 2021 - 2026 KRUMWARE LLC
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -13,8 +13,6 @@
 package metrics
 
 import (
-	"sync"
-
 	"github.com/epinio/epinio/internal/version"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -36,7 +34,7 @@ var (
 	StagingCompletedTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "epinio_staging_completed_total",
-			Help: "Total number of completed staging runs.",
+			Help: "Total number of finished builds, by outcome.",
 		},
 		[]string{"status"},
 	)
@@ -44,7 +42,8 @@ var (
 	DeploymentsTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "epinio_deployments_total",
-			Help: "Total number of application deployments initiated through the API.",
+			Help: "Total number of application deployments " +
+				"initiated through the API.",
 		},
 		[]string{"status"},
 	)
@@ -56,12 +55,6 @@ var (
 		},
 		[]string{"version"},
 	)
-
-	// recordedStages ensures each stage ID is counted once, even if multiple
-	// observers (HTTP + websocket, async deploy, etc.) wait on the same build.
-	// Entries are retained for the process lifetime so late observers cannot
-	// double-count; memory is one small key per completed stage ID.
-	recordedStages sync.Map
 )
 
 func init() {
@@ -80,20 +73,17 @@ func init() {
 	}
 }
 
-// RecordStagingOnce records a staging outcome once per stage ID.
-// Watch/context errors are not build outcomes and must not call this.
-func RecordStagingOnce(stageID, status string) {
+// RecordStaging records the outcome of one finished build. Each build has
+// a single observer (its operation), so no dedupe is needed. Wait errors
+// are not build outcomes and must not call this.
+func RecordStaging(status string) {
 	if status != StatusSuccess && status != StatusFailure {
 		return
-	}
-	if stageID != "" {
-		if _, already := recordedStages.LoadOrStore(stageID, struct{}{}); already {
-			return
-		}
 	}
 	StagingCompletedTotal.WithLabelValues(status).Inc()
 }
 
+// RecordDeployment records the outcome of one deploy attempt.
 func RecordDeployment(status string) {
 	if status != StatusSuccess && status != StatusFailure {
 		return

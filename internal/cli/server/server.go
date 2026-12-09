@@ -1,4 +1,4 @@
-// Copyright © 2021 - 2023 SUSE LLC
+// Copyright © 2021 - 2026 KRUMWARE LLC
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -106,9 +106,11 @@ func NewHandler() (*gin.Engine, error) {
 	router.Use(
 		otelgin.Middleware(tracing.ServiceName, otelgin.WithFilter(tracedPath)),
 		middleware.GinLogger(),
+		// Outside Recovery, so a request that panics is still counted
+		// with the 500 that Recovery writes.
+		middleware.Prometheus(),
 		middleware.Recovery,
 		middleware.InitContext(),
-		middleware.Prometheus(),
 	)
 
 	// No authentication, no session. This is epinio's version and auth information.

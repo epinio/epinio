@@ -1,4 +1,4 @@
-// Copyright © 2021 - 2023 SUSE LLC
+// Copyright © 2021 - 2026 KRUMWARE LLC
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -28,26 +28,33 @@ func TestStagingAndDeploymentSeriesPreCreated(t *testing.T) {
 	}
 }
 
-func TestRecordStagingOnceDedupesByStageID(t *testing.T) {
-	stageID := t.Name()
-	before := testutil.ToFloat64(metrics.StagingCompletedTotal.WithLabelValues(metrics.StatusSuccess))
+func TestRecordStagingCountsEachOutcome(t *testing.T) {
+	success := metrics.StagingCompletedTotal.WithLabelValues(
+		metrics.StatusSuccess,
+	)
+	failure := metrics.StagingCompletedTotal.WithLabelValues(
+		metrics.StatusFailure,
+	)
+	beforeSuccess := testutil.ToFloat64(success)
+	beforeFailure := testutil.ToFloat64(failure)
 
-	metrics.RecordStagingOnce(stageID, metrics.StatusSuccess)
-	metrics.RecordStagingOnce(stageID, metrics.StatusSuccess)
-	metrics.RecordStagingOnce(stageID, metrics.StatusFailure)
+	metrics.RecordStaging(metrics.StatusSuccess)
+	metrics.RecordStaging(metrics.StatusSuccess)
+	metrics.RecordStaging(metrics.StatusFailure)
 
-	after := testutil.ToFloat64(metrics.StagingCompletedTotal.WithLabelValues(metrics.StatusSuccess))
-	if after != before+1 {
-		t.Fatalf("expected success counter to increase by 1, before=%v after=%v", before, after)
+	if got := testutil.ToFloat64(success); got != beforeSuccess+2 {
+		t.Fatalf("success: want %v, got %v", beforeSuccess+2, got)
+	}
+	if got := testutil.ToFloat64(failure); got != beforeFailure+1 {
+		t.Fatalf("failure: want %v, got %v", beforeFailure+1, got)
 	}
 }
 
-func TestRecordStagingOnceIgnoresUnknownStatus(t *testing.T) {
-	stageID := t.Name()
+func TestRecordStagingIgnoresUnknownStatus(t *testing.T) {
 	beforeSuccess := testutil.ToFloat64(metrics.StagingCompletedTotal.WithLabelValues(metrics.StatusSuccess))
 	beforeFailure := testutil.ToFloat64(metrics.StagingCompletedTotal.WithLabelValues(metrics.StatusFailure))
 
-	metrics.RecordStagingOnce(stageID, "error")
+	metrics.RecordStaging("error")
 
 	if testutil.ToFloat64(metrics.StagingCompletedTotal.WithLabelValues(metrics.StatusSuccess)) != beforeSuccess {
 		t.Fatal("success counter changed for unknown status")
