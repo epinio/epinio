@@ -376,7 +376,7 @@ func (a *Workload) generatePodInfo(pods []corev1.Pod) map[string]*models.PodInfo
 	return result
 }
 
-// podStartupMs is readyAt − CreatedAt in milliseconds (EPINIO-773).
+// podStartupMs is readyAt − CreatedAt in milliseconds.
 // Returns nil when restarts > 0 (Ready may have recycled) or when Ready
 // has not become true yet.
 func podStartupMs(pod *corev1.Pod, restarts int32) *int64 {

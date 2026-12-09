@@ -97,13 +97,15 @@ func TestBuildStampsLastBuildOnSuccess(t *testing.T) {
 	cluster, patches := statusPatchCluster(t, job)
 	app := models.NewAppRef("myapp", "workspace")
 
-	success, err := waitForStagingCompletion(context.Background(), cluster, app, "stage-1", []batchv1.Job{*job})
+	completed, success, err := waitForStagingCompletion(context.Background(), cluster, []batchv1.Job{*job})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if !success {
 		t.Fatal("expected build to succeed")
 	}
+
+	stampLastBuild(context.Background(), cluster, app, "stage-1", completed)
 
 	if len(*patches) != 1 {
 		t.Fatalf("expected 1 status patch, got %d", len(*patches))
@@ -128,5 +130,85 @@ func TestBuildStampsLastBuildOnSuccess(t *testing.T) {
 	}
 	if body.Status.LastBuild.StageID != "stage-1" {
 		t.Fatalf("expected stageid stage-1, got %q", body.Status.LastBuild.StageID)
+	}
+}
+
+func TestBuildDoesNotStampOnFailure(t *testing.T) {
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "stage-fail",
+			Namespace: helmchart.Namespace(),
+		},
+		Status: batchv1.JobStatus{
+			Failed: 1,
+			Conditions: []batchv1.JobCondition{{
+				Type:   batchv1.JobFailed,
+				Status: corev1.ConditionTrue,
+			}},
+		},
+	}
+
+	cluster, patches := statusPatchCluster(t, job)
+
+	_, success, err := waitForStagingCompletion(context.Background(), cluster, []batchv1.Job{*job})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if success {
+		t.Fatal("expected build to fail")
+	}
+	if len(*patches) != 0 {
+		t.Fatalf("expected no status patch on failed build, got %d", len(*patches))
+	}
+}
+
+func TestDeployStampsLastDeployOnSuccess(t *testing.T) {
+	cluster, patches := statusPatchCluster(t)
+	app := models.NewAppRef("myapp", "workspace")
+	started := time.Now().UTC().Add(-1500 * time.Millisecond)
+
+	stampLastDeploy(context.Background(), cluster, app, "stage-2", started)
+
+	if len(*patches) != 1 {
+		t.Fatalf("expected 1 status patch, got %d", len(*patches))
+	}
+
+	var body struct {
+		Status struct {
+			LastDeploy *models.LifecycleTiming `json:"lastdeploy"`
+		} `json:"status"`
+	}
+	if err := json.Unmarshal((*patches)[0], &body); err != nil {
+		t.Fatalf("unmarshaling patch: %v", err)
+	}
+	if body.Status.LastDeploy == nil {
+		t.Fatalf("expected status.lastdeploy in patch: %s", (*patches)[0])
+	}
+	if body.Status.LastDeploy.DurationMs < 1000 {
+		t.Fatalf("expected durationms >= 1000, got %d", body.Status.LastDeploy.DurationMs)
+	}
+	if body.Status.LastDeploy.Result != models.AppLifecycleSucceeded {
+		t.Fatalf("expected result succeeded, got %q", body.Status.LastDeploy.Result)
+	}
+	if body.Status.LastDeploy.StageID != "stage-2" {
+		t.Fatalf("expected stageid stage-2, got %q", body.Status.LastDeploy.StageID)
+	}
+}
+
+func TestRunDeployDoesNotStampOnFailure(t *testing.T) {
+	cluster, patches := statusPatchCluster(t)
+	app := models.NewAppRef("myapp", "workspace")
+	req := models.DeployRequest{
+		App:      app,
+		Stage:    models.StageRef{ID: "stage-3"},
+		ImageURL: "registry.local/apps/myapp:stage-3",
+	}
+
+	err := runDeploy(context.Background(), cluster, req, "admin", operationReporter{})
+	if err == nil {
+		t.Fatal("expected runDeploy to fail when App CR is missing")
+	}
+	if len(*patches) != 0 {
+		t.Fatalf("expected no status patch on failed deploy, got %d", len(*patches))
 	}
 }

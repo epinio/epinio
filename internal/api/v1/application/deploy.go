@@ -280,33 +280,13 @@ func runDeploy(
 		}
 	}
 
-	// Deploy duration starts at the transition to deploying (EPINIO-773).
+	// Deploy duration starts at the transition to deploying.
 	// AsyncDeployStatus.DeployStartedAt is gone with the operations rework;
-	// stamp LastDeploy from this instant instead.
+	// stamp LastDeploy from this instant on successful completion.
 	rep.Phase(models.OperationDeploying)
 	deployStarted := time.Now().UTC()
-	var deployErr error
-	defer func() {
-		stamp := application.NewLifecycleTiming(
-			deployStarted,
-			time.Now().UTC(),
-			stageID,
-			application.LifecycleResult(deployErr == nil),
-		)
-		if err := application.SetLastDeploy(ctx, cluster, req.App, stamp); err != nil {
-			requestctx.Logger(ctx).Errorw(
-				"stamping lastdeploy on app status",
-				"error",
-				err,
-				"namespace",
-				req.App.Namespace,
-				"app",
-				req.App.Name,
-			)
-		}
-	}()
 
-	result, deployErr := deployImage(
+	result, err := deployImage(
 		ctx,
 		cluster,
 		req.App,
@@ -314,12 +294,40 @@ func runDeploy(
 		stageID,
 		imageURL,
 	)
-	if deployErr != nil {
-		return deployErr
+	if err != nil {
+		return err
 	}
 	rep.Deployed(result.Routes, result.Warnings)
 
+	stampLastDeploy(ctx, cluster, req.App, stageID, deployStarted)
+
 	return nil
+}
+
+func stampLastDeploy(
+	ctx context.Context,
+	cluster *kubernetes.Cluster,
+	app models.AppRef,
+	stageID string,
+	started time.Time,
+) {
+	stamp := application.NewLifecycleTiming(
+		started,
+		time.Now().UTC(),
+		stageID,
+		models.AppLifecycleSucceeded,
+	)
+	if err := application.SetLastDeploy(ctx, cluster, app, stamp); err != nil {
+		requestctx.Logger(ctx).Errorw(
+			"stamping lastdeploy on app status",
+			"error",
+			err,
+			"namespace",
+			app.Namespace,
+			"app",
+			app.Name,
+		)
+	}
 }
 
 // deployImage points the app at imageURL and deploys it with the app

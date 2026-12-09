@@ -56,10 +56,10 @@ const (
 )
 
 // LifecycleTiming is the normalized timing block for one build or deploy
-// attempt (EPINIO-772). JSON names match the App CRD status.lastbuild /
+// attempt. JSON names match the App CRD status.lastbuild /
 // lastdeploy fields from helm-charts chart/epinio/crds/app-crd.yaml
-// (EPINIO-781: durationms, finishedat, result, stageid) so the API DTO
-// and CR share one shape. Ticket sketch camelCase / stage_id tags are
+// (durationms, finishedat, result, stageid) so the API DTO
+// and CR share one shape. The camelCase / stage_id tags are
 // intentionally not used.
 type LifecycleTiming struct {
 	DurationMs int64  `json:"durationms"`
@@ -169,7 +169,7 @@ type PodInfo struct {
 	Restarts    int32  `json:"restarts"`
 	Ready       bool   `json:"ready"`
 	// StartupMs is how long the instance took to become ready, in
-	// milliseconds. Derived from pod times (EPINIO-772); not a full
+	// milliseconds. Derived from pod times; not a full
 	// LifecycleTiming. Omitted when not available.
 	StartupMs *int64 `json:"startupMs,omitempty"`
 	// FailureReason is non-empty when the pod will not become ready without

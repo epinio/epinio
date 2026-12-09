@@ -71,7 +71,6 @@ var _ = Describe("LifecycleTimingFromJobs", func() {
 			}},
 			"stage-job",
 			models.AppLifecycleSucceeded,
-			time.Time{},
 		)
 
 		Expect(stamp.DurationMs).To(Equal(int64(45000)))
@@ -93,34 +92,10 @@ var _ = Describe("LifecycleTimingFromJobs", func() {
 			},
 			"stage-multi",
 			models.AppLifecycleSucceeded,
-			time.Time{},
 		)
 
 		Expect(stamp.DurationMs).To(Equal(int64(30000)))
 		Expect(stamp.FinishedAt).To(Equal(end2.UTC().Format(time.RFC3339)))
-	})
-
-	It("uses fallbackStart when no jobs have StartTime so duration is not zero", func() {
-		fallback := time.Date(2026, 11, 9, 10, 0, 0, 0, time.UTC)
-
-		stamp := application.LifecycleTimingFromJobs(
-			nil,
-			"stage-timeout",
-			models.AppLifecycleFailed,
-			fallback,
-		)
-
-		Expect(stamp.Result).To(Equal(models.AppLifecycleFailed))
-		Expect(stamp.StageID).To(Equal("stage-timeout"))
-		Expect(stamp.DurationMs).To(BeNumerically(">", 0))
-		Expect(stamp.FinishedAt).NotTo(Equal(fallback.Format(time.RFC3339)))
-	})
-})
-
-var _ = Describe("LifecycleResult", func() {
-	It("maps success and failure to the CRD result values", func() {
-		Expect(application.LifecycleResult(true)).To(Equal(models.AppLifecycleSucceeded))
-		Expect(application.LifecycleResult(false)).To(Equal(models.AppLifecycleFailed))
 	})
 })
 

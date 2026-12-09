@@ -43,16 +43,13 @@ func NewLifecycleTiming(started, finished time.Time, stageID, result string) mod
 	}
 }
 
-// LifecycleTimingFromJobs builds a staging timing from Job status times
-// (EPINIO-773): earliest StartTime and latest CompletionTime across jobs.
-// Missing CompletionTime falls back to now. Missing StartTime (or no jobs
-// completed before a wait error) falls back to fallbackStart — typically
-// when waitForStagingCompletion began — so a failed/timed-out stage does
-// not stamp a misleading 0 ms duration.
+// LifecycleTimingFromJobs builds a staging timing from Job status times:
+// earliest StartTime and latest CompletionTime across jobs.
+// Missing CompletionTime falls back to now; missing StartTime yields a zero
+// duration ending at finished.
 func LifecycleTimingFromJobs(
 	jobs []batchv1.Job,
 	stageID, result string,
-	fallbackStart time.Time,
 ) models.LifecycleTiming {
 	var started time.Time
 	var finished time.Time
@@ -82,22 +79,10 @@ func LifecycleTimingFromJobs(
 		finished = time.Now().UTC()
 	}
 	if !haveStart {
-		if !fallbackStart.IsZero() {
-			started = fallbackStart.UTC()
-		} else {
-			started = finished
-		}
+		started = finished
 	}
 
 	return NewLifecycleTiming(started, finished, stageID, result)
-}
-
-// LifecycleResult maps a successful/failed outcome to the CRD result value.
-func LifecycleResult(succeeded bool) string {
-	if succeeded {
-		return models.AppLifecycleSucceeded
-	}
-	return models.AppLifecycleFailed
 }
 
 // LifecycleStatusMergePatch builds the merge-patch body for status.lastbuild
