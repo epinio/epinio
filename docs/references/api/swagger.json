@@ -338,6 +338,116 @@
         }
       }
     },
+    "/auth/login": {
+      "post": {
+        "description": "Log in with a local username and password. On success the server sets the\nHttpOnly EPINIO_SESSION cookie and the readable EPINIO_CSRF cookie. Mutating\nrequests made with the session cookie must send the CSRF value in the\nX-Api-Csrf header. The request body may be JSON or form-encoded.",
+        "tags": [
+          "Auth"
+        ],
+        "operationId": "AuthLogin",
+        "parameters": [
+          {
+            "name": "Body",
+            "in": "body",
+            "schema": {
+              "$ref": "#/definitions/LoginRequest"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/responses/AuthLoginResponse"
+          },
+          "400": {
+            "$ref": "#/responses/AuthErrorResponse"
+          },
+          "401": {
+            "$ref": "#/responses/AuthErrorResponse"
+          }
+        }
+      }
+    },
+    "/auth/logout": {
+      "post": {
+        "description": "Log out by clearing the session, CSRF and OIDC flow cookies. Sessions are\nsigned tokens with no server-side store, so clearing the cookies revokes them.",
+        "tags": [
+          "Auth"
+        ],
+        "operationId": "AuthLogout",
+        "responses": {
+          "200": {
+            "$ref": "#/responses/AuthLogoutResponse"
+          }
+        }
+      }
+    },
+    "/auth/oidc/callback": {
+      "get": {
+        "description": "Complete the OIDC login flow. Dex redirects the browser here with the code and\nstate. The server checks the state and nonce, requires a verified email, exchanges\nthe code, creates or updates the user, sets the session and CSRF cookies, and\nredirects to /.",
+        "tags": [
+          "Auth"
+        ],
+        "operationId": "AuthOIDCCallback",
+        "parameters": [
+          {
+            "type": "string",
+            "x-go-name": "Code",
+            "description": "Authorization code returned by Dex",
+            "name": "code",
+            "in": "query"
+          },
+          {
+            "type": "string",
+            "x-go-name": "State",
+            "description": "State value that must match the flow cookie",
+            "name": "state",
+            "in": "query"
+          },
+          {
+            "type": "string",
+            "x-go-name": "Error",
+            "description": "Error code returned by Dex, if the login failed",
+            "name": "error",
+            "in": "query"
+          },
+          {
+            "type": "string",
+            "x-go-name": "ErrorDescription",
+            "description": "Human-readable error description returned by Dex",
+            "name": "error_description",
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "302": {
+            "$ref": "#/responses/AuthOIDCCallbackRedirectResponse"
+          },
+          "400": {
+            "$ref": "#/responses/AuthErrorResponse"
+          },
+          "401": {
+            "$ref": "#/responses/AuthErrorResponse"
+          }
+        }
+      }
+    },
+    "/auth/oidc/start": {
+      "get": {
+        "description": "Start the OIDC login flow with PKCE. Sets a short-lived flow cookie that holds\nthe PKCE verifier, state and nonce, then redirects the browser to the Dex\nauthorize URL.",
+        "tags": [
+          "Auth"
+        ],
+        "operationId": "AuthOIDCStart",
+        "responses": {
+          "302": {
+            "$ref": "#/responses/AuthOIDCRedirectResponse"
+          },
+          "500": {
+            "$ref": "#/responses/AuthErrorResponse"
+          }
+        }
+      }
+    },
     "/authtoken": {
       "get": {
         "tags": [
@@ -4834,6 +4944,44 @@
       },
       "x-go-package": "github.com/epinio/epinio/pkg/api/core/v1/models"
     },
+    "LoginRequest": {
+      "description": "LoginRequest is the body of POST /api/v1/auth/login. The endpoint also accepts\nthe same fields form-encoded.",
+      "type": "object",
+      "properties": {
+        "password": {
+          "type": "string",
+          "x-go-name": "Password"
+        },
+        "username": {
+          "type": "string",
+          "x-go-name": "Username"
+        }
+      },
+      "x-go-package": "github.com/epinio/epinio/pkg/api/core/v1/models"
+    },
+    "LoginResponse": {
+      "description": "LoginResponse is returned by POST /api/v1/auth/login on success. The session\n(EPINIO_SESSION) and CSRF (EPINIO_CSRF) cookies are set on the response.",
+      "type": "object",
+      "properties": {
+        "user": {
+          "type": "string",
+          "x-go-name": "User"
+        }
+      },
+      "x-go-package": "github.com/epinio/epinio/pkg/api/core/v1/models"
+    },
+    "LogoutResponse": {
+      "description": "It clears the session, CSRF and OIDC flow cookies.",
+      "type": "object",
+      "title": "LogoutResponse is returned by POST /api/v1/auth/logout.",
+      "properties": {
+        "status": {
+          "type": "string",
+          "x-go-name": "Status"
+        }
+      },
+      "x-go-package": "github.com/epinio/epinio/pkg/api/core/v1/models"
+    },
     "MeResponse": {
       "description": "MeResponse contains information about the current authenticated user",
       "type": "object",
@@ -5621,6 +5769,30 @@
       "schema": {
         "$ref": "#/definitions/AppList"
       }
+    },
+    "AuthErrorResponse": {
+      "description": "",
+      "schema": {
+        "$ref": "#/definitions/ErrorResponse"
+      }
+    },
+    "AuthLoginResponse": {
+      "description": "",
+      "schema": {
+        "$ref": "#/definitions/LoginResponse"
+      }
+    },
+    "AuthLogoutResponse": {
+      "description": "",
+      "schema": {
+        "$ref": "#/definitions/LogoutResponse"
+      }
+    },
+    "AuthOIDCCallbackRedirectResponse": {
+      "description": ""
+    },
+    "AuthOIDCRedirectResponse": {
+      "description": ""
     },
     "AuthTokenResponse": {
       "description": "",

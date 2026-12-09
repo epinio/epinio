@@ -620,6 +620,25 @@ type AuthTokenResponse struct {
 	Token string `json:"token,omitempty"`
 }
 
+// LoginRequest is the body of POST /api/v1/auth/login. The endpoint also accepts
+// the same fields form-encoded.
+type LoginRequest struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
+// LoginResponse is returned by POST /api/v1/auth/login on success. The session
+// (EPINIO_SESSION) and CSRF (EPINIO_CSRF) cookies are set on the response.
+type LoginResponse struct {
+	User string `json:"user"`
+}
+
+// LogoutResponse is returned by POST /api/v1/auth/logout.
+// It clears the session, CSRF and OIDC flow cookies.
+type LogoutResponse struct {
+	Status string `json:"status"`
+}
+
 // NamespaceCreateRequest contains the name of the namespace that should be created
 type NamespaceCreateRequest struct {
 	Name string `json:"name,omitempty"`
