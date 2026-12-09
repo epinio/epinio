@@ -284,7 +284,13 @@ func buildAndWait(
 		return staged, apiErrorAsError(apiErr)
 	}
 
-	completed, success, err := waitForStagingCompletion(ctx, cluster, jobs)
+	success, err := awaitBuild(
+		ctx,
+		cluster,
+		req.App,
+		staged.Stage.ID,
+		jobs,
+	)
 	if err != nil {
 		return staged, fmt.Errorf("waiting for the build: %w", err)
 	}
@@ -294,8 +300,6 @@ func buildAndWait(
 			staged.Stage.ID,
 		)
 	}
-
-	stampLastBuild(ctx, cluster, req.App, staged.Stage.ID, completed)
 
 	// Only a finished build has an image to point at, so a failed rebuild
 	// keeps the previous builtimageurl.
@@ -628,64 +632,82 @@ func stageJobs(ctx context.Context, cluster *kubernetes.Cluster, namespace, stag
 }
 
 // waitForStagingCompletion waits until all provided jobs finish and reports success or failure.
-// It returns (completed, true, nil) on success, (completed, false, nil) on job failure,
-// or (nil, false, err) on unexpected errors.
-func waitForStagingCompletion(
-	ctx context.Context,
-	cluster *kubernetes.Cluster,
-	jobs []batchv1.Job,
-) ([]batchv1.Job, bool, error) {
-	completed := make([]batchv1.Job, 0, len(jobs))
-
+// It returns (true, nil) on success, (false, nil) on job failure, or (false, err) on unexpected errors.
+func waitForStagingCompletion(ctx context.Context, cluster *kubernetes.Cluster, jobs []batchv1.Job) (bool, error) {
 	for _, job := range jobs {
 		if err := cluster.WaitForJobDone(ctx, helmchart.Namespace(), job.Name, duration.ToAppBuilt()); err != nil {
-			return nil, false, err
+			return false, err
 		}
 
+		failed, err := cluster.IsJobFailed(ctx, job.Name, helmchart.Namespace())
+		if err != nil {
+			return false, err
+		}
+		if failed {
+			return false, nil
+		}
+	}
+
+	return true, nil
+}
+
+// awaitBuild waits for the staging jobs and stamps status.lastbuild when
+// they succeed. A failed or interrupted build leaves the previous stamp in
+// place, so the app keeps its last successful build timing.
+func awaitBuild(
+	ctx context.Context,
+	cluster *kubernetes.Cluster,
+	app models.AppRef,
+	stageID string,
+	jobs []batchv1.Job,
+) (bool, error) {
+	success, err := waitForStagingCompletion(ctx, cluster, jobs)
+	if err != nil || !success {
+		return success, err
+	}
+
+	stampLastBuild(ctx, cluster, app, stageID, jobs)
+	return true, nil
+}
+
+// stampLastBuild reads the finished jobs' start and completion times and
+// writes them as status.lastbuild. A failed write is logged, not returned:
+// the build itself succeeded.
+func stampLastBuild(
+	ctx context.Context,
+	cluster *kubernetes.Cluster,
+	app models.AppRef,
+	stageID string,
+	jobs []batchv1.Job,
+) {
+	log := requestctx.Logger(ctx).With(
+		"namespace",
+		app.Namespace,
+		"app",
+		app.Name,
+	)
+
+	finished := make([]batchv1.Job, 0, len(jobs))
+	for _, job := range jobs {
 		fresh, err := cluster.Kubectl.BatchV1().Jobs(helmchart.Namespace()).Get(
 			ctx,
 			job.Name,
 			metav1.GetOptions{},
 		)
 		if err != nil {
-			return nil, false, err
+			log.Errorw("reading build job times", "error", err)
+			return
 		}
-		completed = append(completed, *fresh)
-
-		failed, err := cluster.IsJobFailed(ctx, job.Name, helmchart.Namespace())
-		if err != nil {
-			return nil, false, err
-		}
-		if failed {
-			return completed, false, nil
-		}
+		finished = append(finished, *fresh)
 	}
 
-	return completed, true, nil
-}
-
-func stampLastBuild(
-	ctx context.Context,
-	cluster *kubernetes.Cluster,
-	app models.AppRef,
-	stageID string,
-	completed []batchv1.Job,
-) {
 	stamp := application.LifecycleTimingFromJobs(
-		completed,
+		finished,
 		stageID,
 		models.AppLifecycleSucceeded,
 	)
 	if err := application.SetLastBuild(ctx, cluster, app, stamp); err != nil {
-		requestctx.Logger(ctx).Errorw(
-			"stamping lastbuild on app status",
-			"error",
-			err,
-			"namespace",
-			app.Namespace,
-			"app",
-			app.Name,
-		)
+		log.Errorw("stamping lastbuild on app status", "error", err)
 	}
 }
 

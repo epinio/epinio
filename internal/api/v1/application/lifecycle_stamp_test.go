@@ -97,15 +97,19 @@ func TestBuildStampsLastBuildOnSuccess(t *testing.T) {
 	cluster, patches := statusPatchCluster(t, job)
 	app := models.NewAppRef("myapp", "workspace")
 
-	completed, success, err := waitForStagingCompletion(context.Background(), cluster, []batchv1.Job{*job})
+	success, err := awaitBuild(
+		context.Background(),
+		cluster,
+		app,
+		"stage-1",
+		[]batchv1.Job{*job},
+	)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if !success {
 		t.Fatal("expected build to succeed")
 	}
-
-	stampLastBuild(context.Background(), cluster, app, "stage-1", completed)
 
 	if len(*patches) != 1 {
 		t.Fatalf("expected 1 status patch, got %d", len(*patches))
@@ -149,8 +153,15 @@ func TestBuildDoesNotStampOnFailure(t *testing.T) {
 	}
 
 	cluster, patches := statusPatchCluster(t, job)
+	app := models.NewAppRef("myapp", "workspace")
 
-	_, success, err := waitForStagingCompletion(context.Background(), cluster, []batchv1.Job{*job})
+	success, err := awaitBuild(
+		context.Background(),
+		cluster,
+		app,
+		"stage-fail",
+		[]batchv1.Job{*job},
+	)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

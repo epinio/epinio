@@ -280,9 +280,8 @@ func runDeploy(
 		}
 	}
 
-	// Deploy duration starts at the transition to deploying.
-	// AsyncDeployStatus.DeployStartedAt is gone with the operations rework;
-	// stamp LastDeploy from this instant on successful completion.
+	// Deploy duration starts at the transition to deploying and is
+	// stamped as status.lastdeploy only when the deploy succeeds.
 	rep.Phase(models.OperationDeploying)
 	deployStarted := time.Now().UTC()
 

@@ -462,7 +462,7 @@ func watchDeploy(
 		return apiErrorAsError(apiErr)
 	}
 
-	_, success, err := waitForStagingCompletion(ctx, cluster, jobs)
+	success, err := waitForStagingCompletion(ctx, cluster, jobs)
 	if err != nil {
 		return fmt.Errorf("waiting for the build: %w", err)
 	}
