@@ -13,6 +13,7 @@ package dex
 
 import (
 	"context"
+	"net/url"
 	"strings"
 
 	"github.com/coreos/go-oidc/v3/oidc"
@@ -65,11 +66,29 @@ func NewOIDCProviderWithConfig(ctx context.Context, config Config) (*OIDCProvide
 		return nil, errors.Wrap(err, "creating the provider")
 	}
 
+	redirectURL := OutOfBrowserURN
+	if config.RedirectURL != "" {
+		redirectURL = config.RedirectURL
+	}
+
+	// Discovery advertises issuer-based absolute URLs even when loaded via the
+	// in-cluster endpoint. Keep AuthURL external for the browser; use the
+	// cluster endpoint for TokenURL so server-side code exchange stays in-cluster.
+	oauthEndpoint := provider.Endpoint()
+	if config.Endpoint != nil && config.Issuer != "" {
+		issuerURL, err := url.Parse(config.Issuer)
+		if err == nil && config.Endpoint.Hostname() != "" &&
+			config.Endpoint.Hostname() != issuerURL.Hostname() {
+			oauthEndpoint.TokenURL = strings.TrimRight(config.Endpoint.String(), "/") + "/token"
+		}
+	}
+
 	config.Oauth2 = &oauth2.Config{
-		Endpoint:    provider.Endpoint(),
-		ClientID:    config.ClientID,
-		RedirectURL: OutOfBrowserURN,
-		Scopes:      DefaultScopes,
+		Endpoint:     oauthEndpoint,
+		ClientID:     config.ClientID,
+		ClientSecret: config.ClientSecret,
+		RedirectURL:  redirectURL,
+		Scopes:       DefaultScopes,
 	}
 
 	return &OIDCProvider{
@@ -82,17 +101,25 @@ func NewOIDCProviderWithConfig(ctx context.Context, config Config) (*OIDCProvide
 // The code_verifier is needed to implement the PKCE auth flow, since this is going to be used by our CLI
 // Ref: https://www.oauth.com/oauth2-servers/pkce/
 func (pc *OIDCProvider) AuthCodeURLWithPKCE() (string, string) {
-	state := uniuri.NewLen(32)
-	codeVerifier := NewCodeVerifier()
+	authCodeURL, codeVerifier, _, _ := pc.AuthCodeURLWithPKCEAndState()
+	return authCodeURL, codeVerifier
+}
 
-	authCodeURL := pc.Config.Oauth2.AuthCodeURL(
+// AuthCodeURLWithPKCEAndState is like AuthCodeURLWithPKCE but also returns the
+// OAuth state and nonce so the browser callback can verify them.
+func (pc *OIDCProvider) AuthCodeURLWithPKCEAndState() (authCodeURL, codeVerifier, state, nonce string) {
+	state = uniuri.NewLen(32)
+	nonce = uniuri.NewLen(32)
+	verifier := NewCodeVerifier()
+
+	authCodeURL = pc.Config.Oauth2.AuthCodeURL(
 		state,
-		oauth2.SetAuthURLParam("code_verifier", codeVerifier.Value),
-		oauth2.SetAuthURLParam("code_challenge", codeVerifier.ChallengeS256()),
+		oauth2.SetAuthURLParam("code_challenge", verifier.ChallengeS256()),
 		oauth2.SetAuthURLParam("code_challenge_method", "S256"),
+		oidc.Nonce(nonce),
 	)
 
-	return authCodeURL, codeVerifier.Value
+	return authCodeURL, verifier.Value, state, nonce
 }
 
 // AddScopes will add scopes to the OIDCProvider.Config.Scopes, extending the DefaultScopes
