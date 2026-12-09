@@ -284,7 +284,13 @@ func buildAndWait(
 		return staged, apiErrorAsError(apiErr)
 	}
 
-	success, err := waitForStagingCompletion(ctx, cluster, jobs)
+	success, err := awaitBuild(
+		ctx,
+		cluster,
+		req.App,
+		staged.Stage.ID,
+		jobs,
+	)
 	if err != nil {
 		return staged, fmt.Errorf("waiting for the build: %w", err)
 	}
@@ -643,6 +649,66 @@ func waitForStagingCompletion(ctx context.Context, cluster *kubernetes.Cluster, 
 	}
 
 	return true, nil
+}
+
+// awaitBuild waits for the staging jobs and stamps status.lastbuild when
+// they succeed. A failed or interrupted build leaves the previous stamp in
+// place, so the app keeps its last successful build timing.
+func awaitBuild(
+	ctx context.Context,
+	cluster *kubernetes.Cluster,
+	app models.AppRef,
+	stageID string,
+	jobs []batchv1.Job,
+) (bool, error) {
+	success, err := waitForStagingCompletion(ctx, cluster, jobs)
+	if err != nil || !success {
+		return success, err
+	}
+
+	stampLastBuild(ctx, cluster, app, stageID, jobs)
+	return true, nil
+}
+
+// stampLastBuild reads the finished jobs' start and completion times and
+// writes them as status.lastbuild. A failed write is logged, not returned:
+// the build itself succeeded.
+func stampLastBuild(
+	ctx context.Context,
+	cluster *kubernetes.Cluster,
+	app models.AppRef,
+	stageID string,
+	jobs []batchv1.Job,
+) {
+	log := requestctx.Logger(ctx).With(
+		"namespace",
+		app.Namespace,
+		"app",
+		app.Name,
+	)
+
+	finished := make([]batchv1.Job, 0, len(jobs))
+	for _, job := range jobs {
+		fresh, err := cluster.Kubectl.BatchV1().Jobs(helmchart.Namespace()).Get(
+			ctx,
+			job.Name,
+			metav1.GetOptions{},
+		)
+		if err != nil {
+			log.Errorw("reading build job times", "error", err)
+			return
+		}
+		finished = append(finished, *fresh)
+	}
+
+	stamp := application.LifecycleTimingFromJobs(
+		finished,
+		stageID,
+		models.AppLifecycleSucceeded,
+	)
+	if err := application.SetLastBuild(ctx, cluster, app, stamp); err != nil {
+		log.Errorw("stamping lastbuild on app status", "error", err)
+	}
 }
 
 // jobDoneState checks current job conditions and reports if all jobs are done and whether they succeeded.
