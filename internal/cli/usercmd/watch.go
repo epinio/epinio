@@ -681,62 +681,75 @@ func (dw *dirWatcher) nextChanges(
 			if !ok {
 				return dw.applyChanges(state, pendingPaths, true)
 			}
-			if ev.Op == fsnotify.Chmod {
-				continue
-			}
-
-			rel, relErr := filepath.Rel(dw.rootDir, ev.Name)
-			if relErr != nil || strings.HasPrefix(rel, "..") || isGitPath(rel) {
-				continue
-			}
-
-			// Ignore-file changes can affect visibility of any file; reconcile.
-			if rel == ".gitignore" || rel == ".epinioignore" {
-				needsReconcile = true
+			reconcile, touched := dw.handleEvent(ev, state, pendingPaths)
+			needsReconcile = needsReconcile || reconcile
+			if touched {
 				resetDebounce()
-				continue
 			}
-
-			info, statErr := os.Stat(ev.Name)
-			if statErr != nil {
-				if os.IsNotExist(statErr) {
-					if _, wasDir := dw.watchedDirs[ev.Name]; wasDir {
-						delete(dw.watchedDirs, ev.Name)
-						needsReconcile = true
-						resetDebounce()
-					} else if _, tracked := state[rel]; tracked {
-						pendingPaths[rel] = struct{}{}
-						resetDebounce()
-					}
-				}
-				continue
-			}
-
-			if info.IsDir() {
-				if dw.shouldIgnore(ev.Name, true) {
-					continue
-				}
-				if ev.Has(fsnotify.Create) || ev.Has(fsnotify.Rename) {
-					files, addErr := dw.addRecursive(ev.Name)
-					if addErr != nil {
-						needsReconcile = true
-					} else {
-						for _, f := range files {
-							pendingPaths[f] = struct{}{}
-						}
-					}
-					resetDebounce()
-				}
-				continue
-			}
-
-			if dw.shouldIgnore(ev.Name, false) {
-				continue
-			}
-			pendingPaths[rel] = struct{}{}
-			resetDebounce()
 		}
 	}
+}
+
+// handleEvent classifies a single fsnotify event. Affected relative paths are
+// recorded in pendingPaths. It reports whether a full reconciliation is needed
+// and whether the debounce timers should be (re)armed.
+func (dw *dirWatcher) handleEvent(
+	ev fsnotify.Event,
+	state fileHashes,
+	pendingPaths map[string]struct{},
+) (needsReconcile, touched bool) {
+	if ev.Op == fsnotify.Chmod {
+		return false, false
+	}
+
+	rel, relErr := filepath.Rel(dw.rootDir, ev.Name)
+	if relErr != nil || strings.HasPrefix(rel, "..") || isGitPath(rel) {
+		return false, false
+	}
+
+	// Ignore-file changes can affect visibility of any file; reconcile.
+	if rel == ".gitignore" || rel == ".epinioignore" {
+		return true, true
+	}
+
+	info, statErr := os.Stat(ev.Name)
+	if statErr != nil {
+		if !os.IsNotExist(statErr) {
+			return false, false
+		}
+		if _, wasDir := dw.watchedDirs[ev.Name]; wasDir {
+			delete(dw.watchedDirs, ev.Name)
+			return true, true
+		}
+		if _, tracked := state[rel]; tracked {
+			pendingPaths[rel] = struct{}{}
+			return false, true
+		}
+		return false, false
+	}
+
+	if info.IsDir() {
+		if dw.shouldIgnore(ev.Name, true) {
+			return false, false
+		}
+		if !ev.Has(fsnotify.Create) && !ev.Has(fsnotify.Rename) {
+			return false, false
+		}
+		files, addErr := dw.addRecursive(ev.Name)
+		if addErr != nil {
+			return true, true
+		}
+		for _, f := range files {
+			pendingPaths[f] = struct{}{}
+		}
+		return false, true
+	}
+
+	if dw.shouldIgnore(ev.Name, false) {
+		return false, false
+	}
+	pendingPaths[rel] = struct{}{}
+	return false, true
 }
 
 func (dw *dirWatcher) applyChanges(
