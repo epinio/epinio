@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"github.com/pkg/errors"
 	"gopkg.in/yaml.v3"
 
@@ -24,9 +25,12 @@ import (
 )
 
 const (
-	watchStateFile    = ".epinio-patch-state"
-	watchConfigFile   = ".epinio-sync.yaml"
-	watchPollInterval = 500 * time.Millisecond
+	watchStateFile         = ".epinio-patch-state"
+	watchConfigFile        = ".epinio-sync.yaml"
+	watchPollInterval      = 500 * time.Millisecond
+	watchDebounceWindow    = 150 * time.Millisecond
+	watchDebounceMaxWait   = 1 * time.Second
+	watchReconcileInterval = 30 * time.Second
 )
 
 type syncConfig struct {
@@ -110,6 +114,25 @@ func (c *EpinioClient) AppWatch(
 		return errors.Wrap(removeStateError, "clearing stale watch state")
 	}
 
+	watcher, watcherErr := newDirWatcher(absPath, watchDebounceWindow, watchDebounceMaxWait)
+	if watcherErr != nil {
+		log.Error(
+			watcherErr,
+			"failed to initialize filesystem watcher, falling back to polling",
+		)
+	} else {
+		defer func() {
+			if watcher != nil {
+				if closeErr := watcher.Close(); closeErr != nil {
+					log.Error(closeErr, "closing filesystem watcher")
+				}
+			}
+		}()
+	}
+
+	reconcileTicker := time.NewTicker(watchReconcileInterval)
+	defer reconcileTicker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -131,15 +154,48 @@ func (c *EpinioClient) AppWatch(
 			if watchStartError != nil {
 				return watchStartError
 			}
+			if watcher != nil {
+				if refreshErr := watcher.refresh(); refreshErr != nil {
+					log.Error(refreshErr, "refreshing watcher after startup")
+				}
+			}
 			continue
 		}
 
-		current, hashError := hashDir(absPath)
-		if hashError != nil {
-			return errors.Wrap(hashError, "hashing source directory")
+		var (
+			current fileHashes
+			changed []string
+			deleted []string
+		)
+		if watcher != nil {
+			var watchErr error
+			current, changed, deleted, watchErr = watcher.nextChanges(
+				ctx,
+				state,
+				reconcileTicker.C,
+			)
+			if watchErr != nil {
+				if errors.Is(watchErr, context.Canceled) ||
+					errors.Is(watchErr, context.DeadlineExceeded) {
+					return nil
+				}
+				log.Error(
+					watchErr,
+					"filesystem watcher failed mid-session, falling back to polling",
+				)
+				_ = watcher.Close()
+				watcher = nil
+				continue
+			}
+		} else {
+			var hashError error
+			current, hashError = hashDir(absPath)
+			if hashError != nil {
+				return errors.Wrap(hashError, "hashing source directory")
+			}
+			changed, deleted = diffHashes(state, current)
 		}
 
-		changed, deleted := diffHashes(state, current)
 		if len(deleted) > 0 {
 			c.ui.Normal().Msg(
 				"Deleted files detected, " +
@@ -154,7 +210,9 @@ func (c *EpinioClient) AppWatch(
 		}
 
 		if len(changed) == 0 {
-			time.Sleep(watchPollInterval)
+			if watcher == nil {
+				time.Sleep(watchPollInterval)
+			}
 			continue
 		}
 
@@ -395,13 +453,9 @@ func loadSyncConfig(dir string) (syncConfig, error) {
 	return cfg, unmarshalError
 }
 
-// hashDir md5-hashes every non-excluded file under dir, returning a map of
-// relative path to hex digest. Exclusions come from .gitignore and
-// .epinioignore (the same files the push command respects), plus the
-// watch-specific state files.
-func hashDir(dir string) (fileHashes, error) {
-	hashes := make(fileHashes)
-
+// loadWatchIgnoreMatcher builds the ignore matcher used by both hashDir and
+// dirWatcher, combining .gitignore, .epinioignore, and watch state files.
+func loadWatchIgnoreMatcher(dir string) (*helpers.IgnoreMatcher, error) {
 	gitignorePatterns, readGitignoreError := readIgnoreFile(
 		filepath.Join(dir, ".gitignore"),
 	)
@@ -420,6 +474,336 @@ func hashDir(dir string) (fileHashes, error) {
 			"loading ignore patterns: %w",
 			loadIgnoreError,
 		)
+	}
+	return matcher, nil
+}
+
+// isGitPath reports whether relPath is ".git" or resides inside ".git/".
+func isGitPath(relPath string) bool {
+	if relPath == ".git" {
+		return true
+	}
+	return strings.HasPrefix(relPath, ".git"+string(filepath.Separator))
+}
+
+// dirWatcher implements hybrid change detection: fsnotify events handle normal
+// file changes (hashing only affected paths), while periodic or error-triggered
+// reconciliation performs a full hashDir scan to recover from missed events.
+type dirWatcher struct {
+	watcher        *fsnotify.Watcher
+	rootDir        string
+	debounceWindow time.Duration
+	maxWait        time.Duration
+	matcher        *helpers.IgnoreMatcher
+	watchedDirs    map[string]struct{}
+}
+
+func newDirWatcher(
+	rootDir string,
+	debounceWindow, maxWait time.Duration,
+) (*dirWatcher, error) {
+	matcher, err := loadWatchIgnoreMatcher(rootDir)
+	if err != nil {
+		return nil, err
+	}
+
+	fsWatcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		return nil, err
+	}
+
+	if maxWait <= 0 {
+		maxWait = watchDebounceMaxWait
+	}
+
+	dw := &dirWatcher{
+		watcher:        fsWatcher,
+		rootDir:        rootDir,
+		debounceWindow: debounceWindow,
+		maxWait:        maxWait,
+		matcher:        matcher,
+		watchedDirs:    make(map[string]struct{}),
+	}
+
+	if _, err := dw.addRecursive(rootDir); err != nil {
+		_ = fsWatcher.Close()
+		return nil, err
+	}
+
+	return dw, nil
+}
+
+func (dw *dirWatcher) Close() error {
+	return dw.watcher.Close()
+}
+
+// refresh reloads ignore rules and ensures all non-ignored directories under
+// rootDir have active watches.
+func (dw *dirWatcher) refresh() error {
+	matcher, err := loadWatchIgnoreMatcher(dw.rootDir)
+	if err != nil {
+		return err
+	}
+	dw.matcher = matcher
+	_, err = dw.addRecursive(dw.rootDir)
+	return err
+}
+
+func (dw *dirWatcher) shouldIgnore(absPath string, isDir bool) bool {
+	rel, err := filepath.Rel(dw.rootDir, absPath)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		return true
+	}
+	if rel == "." {
+		return false
+	}
+	if isGitPath(rel) {
+		return true
+	}
+	return dw.matcher.ShouldIgnore(dw.rootDir, absPath, isDir)
+}
+
+// addRecursive registers fsnotify watches on dir and all non-ignored
+// subdirectories, returning relative paths of regular files found inside.
+func (dw *dirWatcher) addRecursive(dir string) ([]string, error) {
+	var discoveredFiles []string
+	walkErr := filepath.WalkDir(dir, func(
+		filePath string,
+		dirEntry fs.DirEntry,
+		entryError error,
+	) error {
+		if entryError != nil {
+			if os.IsNotExist(entryError) {
+				return nil
+			}
+			return entryError
+		}
+		if dirEntry.IsDir() && dirEntry.Name() == ".git" {
+			return filepath.SkipDir
+		}
+		if filePath != dw.rootDir && dw.shouldIgnore(filePath, dirEntry.IsDir()) {
+			if dirEntry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if dirEntry.IsDir() {
+			if _, watched := dw.watchedDirs[filePath]; !watched {
+				if err := dw.watcher.Add(filePath); err != nil {
+					if os.IsNotExist(err) {
+						return nil
+					}
+					return err
+				}
+				dw.watchedDirs[filePath] = struct{}{}
+			}
+			return nil
+		}
+
+		rel, relErr := filepath.Rel(dw.rootDir, filePath)
+		if relErr != nil {
+			return relErr
+		}
+		discoveredFiles = append(discoveredFiles, rel)
+		return nil
+	})
+	return discoveredFiles, walkErr
+}
+
+// nextChanges waits for either debounced filesystem events or a periodic
+// reconciliation tick, then computes the updated hash map and diff against
+// state. Normal events only MD5-hash the affected paths.
+func (dw *dirWatcher) nextChanges(
+	ctx context.Context,
+	state fileHashes,
+	reconcileCh <-chan time.Time,
+) (fileHashes, []string, []string, error) {
+	pendingPaths := make(map[string]struct{})
+	needsReconcile := false
+
+	debounceTimer := time.NewTimer(dw.debounceWindow)
+	if !debounceTimer.Stop() {
+		select {
+		case <-debounceTimer.C:
+		default:
+		}
+	}
+	defer debounceTimer.Stop()
+
+	maxWaitTimer := time.NewTimer(dw.maxWait)
+	if !maxWaitTimer.Stop() {
+		select {
+		case <-maxWaitTimer.C:
+		default:
+		}
+	}
+	defer maxWaitTimer.Stop()
+	maxWaitArmed := false
+
+	resetDebounce := func() {
+		if !debounceTimer.Stop() {
+			select {
+			case <-debounceTimer.C:
+			default:
+			}
+		}
+		debounceTimer.Reset(dw.debounceWindow)
+		if !maxWaitArmed {
+			maxWaitTimer.Reset(dw.maxWait)
+			maxWaitArmed = true
+		}
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, nil, nil, ctx.Err()
+
+		case <-reconcileCh:
+			needsReconcile = true
+			return dw.applyChanges(state, pendingPaths, needsReconcile)
+
+		case <-debounceTimer.C:
+			return dw.applyChanges(state, pendingPaths, needsReconcile)
+
+		case <-maxWaitTimer.C:
+			return dw.applyChanges(state, pendingPaths, needsReconcile)
+
+		case watchErr, ok := <-dw.watcher.Errors:
+			if !ok {
+				return dw.applyChanges(state, pendingPaths, true)
+			}
+			log.Printf("dirWatcher: watcher error, scheduling reconciliation: %v", watchErr)
+			needsReconcile = true
+			resetDebounce()
+
+		case ev, ok := <-dw.watcher.Events:
+			if !ok {
+				return dw.applyChanges(state, pendingPaths, true)
+			}
+			if ev.Op == fsnotify.Chmod {
+				continue
+			}
+
+			rel, relErr := filepath.Rel(dw.rootDir, ev.Name)
+			if relErr != nil || strings.HasPrefix(rel, "..") || isGitPath(rel) {
+				continue
+			}
+
+			// Ignore-file changes can affect visibility of any file; reconcile.
+			if rel == ".gitignore" || rel == ".epinioignore" {
+				needsReconcile = true
+				resetDebounce()
+				continue
+			}
+
+			info, statErr := os.Stat(ev.Name)
+			if statErr != nil {
+				if os.IsNotExist(statErr) {
+					if _, wasDir := dw.watchedDirs[ev.Name]; wasDir {
+						delete(dw.watchedDirs, ev.Name)
+						needsReconcile = true
+						resetDebounce()
+					} else if _, tracked := state[rel]; tracked {
+						pendingPaths[rel] = struct{}{}
+						resetDebounce()
+					}
+				}
+				continue
+			}
+
+			if info.IsDir() {
+				if dw.shouldIgnore(ev.Name, true) {
+					continue
+				}
+				if ev.Has(fsnotify.Create) || ev.Has(fsnotify.Rename) {
+					files, addErr := dw.addRecursive(ev.Name)
+					if addErr != nil {
+						needsReconcile = true
+					} else {
+						for _, f := range files {
+							pendingPaths[f] = struct{}{}
+						}
+					}
+					resetDebounce()
+				}
+				continue
+			}
+
+			if dw.shouldIgnore(ev.Name, false) {
+				continue
+			}
+			pendingPaths[rel] = struct{}{}
+			resetDebounce()
+		}
+	}
+}
+
+func (dw *dirWatcher) applyChanges(
+	state fileHashes,
+	pendingPaths map[string]struct{},
+	needsReconcile bool,
+) (fileHashes, []string, []string, error) {
+	if needsReconcile {
+		if err := dw.refresh(); err != nil {
+			return nil, nil, nil, err
+		}
+		current, err := hashDir(dw.rootDir)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		changed, deleted := diffHashes(state, current)
+		return current, changed, deleted, nil
+	}
+
+	current := make(fileHashes, len(state)+len(pendingPaths))
+	for k, v := range state {
+		current[k] = v
+	}
+
+	for rel := range pendingPaths {
+		fullPath := filepath.Join(dw.rootDir, rel)
+		info, statErr := os.Stat(fullPath)
+		if statErr != nil {
+			if os.IsNotExist(statErr) {
+				delete(current, rel)
+				continue
+			}
+			return nil, nil, nil, fmt.Errorf("stat %s: %w", rel, statErr)
+		}
+		if info.IsDir() {
+			continue
+		}
+		if dw.shouldIgnore(fullPath, false) {
+			delete(current, rel)
+			continue
+		}
+
+		digest, hashErr := md5File(fullPath)
+		if hashErr != nil {
+			if os.IsNotExist(hashErr) {
+				delete(current, rel)
+				continue
+			}
+			return nil, nil, nil, fmt.Errorf("hashing %s: %w", rel, hashErr)
+		}
+		current[rel] = digest
+	}
+
+	changed, deleted := diffHashes(state, current)
+	return current, changed, deleted, nil
+}
+
+// hashDir md5-hashes every non-excluded file under dir, returning a map of
+// relative path to hex digest. Exclusions come from .gitignore and
+// .epinioignore (the same files the push command respects), plus the
+// watch-specific state files.
+func hashDir(dir string) (fileHashes, error) {
+	hashes := make(fileHashes)
+
+	matcher, loadIgnoreError := loadWatchIgnoreMatcher(dir)
+	if loadIgnoreError != nil {
+		return nil, loadIgnoreError
 	}
 
 	walkError := filepath.WalkDir(dir, func(

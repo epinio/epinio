@@ -13,9 +13,11 @@ package usercmd
 
 import (
 	"archive/tar"
+	"context"
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -299,6 +301,264 @@ var _ = Describe("watch helpers", func() {
 		It("fails when the command fails", func() {
 			runError := runBuildCmd("exit 1", workDir)
 			Expect(runError).To(HaveOccurred())
+		})
+	})
+
+	Describe("dirWatcher (hybrid)", func() {
+
+		It("detects a modified file via fsnotify without rehashing unchanged files", func() {
+			writeFile("main.go", "package main\n// v1")
+			writeFile("unchanged.go", "package main\n// static")
+
+			initial, err := hashDir(workDir)
+			Expect(err).ToNot(HaveOccurred())
+
+			watcher, err := newDirWatcher(workDir, 50*time.Millisecond, 500*time.Millisecond)
+			Expect(err).ToNot(HaveOccurred())
+			defer func() {
+				Expect(watcher.Close()).To(Succeed())
+			}()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			reconcileCh := make(chan time.Time)
+
+			targetPath := filepath.Join(workDir, "main.go")
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				time.Sleep(50 * time.Millisecond)
+				_ = os.WriteFile(targetPath, []byte("package main\n// v2"), 0o644)
+			}()
+
+			current, changed, deleted, err := watcher.nextChanges(ctx, initial, reconcileCh)
+			<-done
+			Expect(err).ToNot(HaveOccurred())
+			Expect(changed).To(ConsistOf("main.go"))
+			Expect(deleted).To(BeEmpty())
+			Expect(current["unchanged.go"]).To(Equal(initial["unchanged.go"]))
+			Expect(current["main.go"]).ToNot(Equal(initial["main.go"]))
+		})
+
+		It("detects a deleted file via fsnotify", func() {
+			writeFile("main.go", "package main")
+			writeFile("drop.go", "package main")
+
+			initial, err := hashDir(workDir)
+			Expect(err).ToNot(HaveOccurred())
+
+			watcher, err := newDirWatcher(workDir, 50*time.Millisecond, 500*time.Millisecond)
+			Expect(err).ToNot(HaveOccurred())
+			defer func() {
+				Expect(watcher.Close()).To(Succeed())
+			}()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			reconcileCh := make(chan time.Time)
+
+			dropPath := filepath.Join(workDir, "drop.go")
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				time.Sleep(50 * time.Millisecond)
+				_ = os.Remove(dropPath)
+			}()
+
+			current, changed, deleted, err := watcher.nextChanges(ctx, initial, reconcileCh)
+			<-done
+			Expect(err).ToNot(HaveOccurred())
+			Expect(changed).To(BeEmpty())
+			Expect(deleted).To(ConsistOf("drop.go"))
+			Expect(current).ToNot(HaveKey("drop.go"))
+		})
+
+		It("detects files added in a newly created subdirectory", func() {
+			writeFile("main.go", "package main")
+
+			initial, err := hashDir(workDir)
+			Expect(err).ToNot(HaveOccurred())
+
+			watcher, err := newDirWatcher(workDir, 80*time.Millisecond, 500*time.Millisecond)
+			Expect(err).ToNot(HaveOccurred())
+			defer func() {
+				Expect(watcher.Close()).To(Succeed())
+			}()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			reconcileCh := make(chan time.Time)
+
+			nestedPath := filepath.Join(workDir, "pkg", "helper.go")
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				time.Sleep(50 * time.Millisecond)
+				_ = os.MkdirAll(filepath.Dir(nestedPath), 0o755)
+				_ = os.WriteFile(nestedPath, []byte("package pkg"), 0o644)
+			}()
+
+			_, changed, deleted, err := watcher.nextChanges(ctx, initial, reconcileCh)
+			<-done
+			Expect(err).ToNot(HaveOccurred())
+			Expect(changed).To(ConsistOf(filepath.Join("pkg", "helper.go")))
+			Expect(deleted).To(BeEmpty())
+		})
+
+		It("reconciles missed changes on periodic reconcile tick", func() {
+			writeFile("main.go", "package main\n// updated-on-disk")
+
+			// Simulate a stale state where a prior edit was missed by the watcher.
+			staleState := fileHashes{"main.go": "outdated-digest"}
+
+			watcher, err := newDirWatcher(workDir, 50*time.Millisecond, 500*time.Millisecond)
+			Expect(err).ToNot(HaveOccurred())
+			defer func() {
+				Expect(watcher.Close()).To(Succeed())
+			}()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			reconcileCh := make(chan time.Time, 1)
+			reconcileCh <- time.Now()
+
+			current, changed, deleted, err := watcher.nextChanges(ctx, staleState, reconcileCh)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(changed).To(ConsistOf("main.go"))
+			Expect(deleted).To(BeEmpty())
+			Expect(current["main.go"]).ToNot(Equal("outdated-digest"))
+		})
+
+		It("flushes within maxWait during a continuous write storm", func() {
+			writeFile("main.go", "package main\n// v0")
+
+			initial, err := hashDir(workDir)
+			Expect(err).ToNot(HaveOccurred())
+
+			// Debounce 120ms, maxWait 300ms; writes arrive every 40ms.
+			watcher, err := newDirWatcher(workDir, 120*time.Millisecond, 300*time.Millisecond)
+			Expect(err).ToNot(HaveOccurred())
+			defer func() {
+				Expect(watcher.Close()).To(Succeed())
+			}()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			reconcileCh := make(chan time.Time)
+
+			targetPath := filepath.Join(workDir, "main.go")
+			stopWrites := make(chan struct{})
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				ticker := time.NewTicker(40 * time.Millisecond)
+				defer ticker.Stop()
+				for i := 1; ; i++ {
+					select {
+					case <-stopWrites:
+						return
+					case <-ticker.C:
+						_ = os.WriteFile(targetPath, []byte("package main\n// v"+string(rune('0'+(i%10)))), 0o644)
+					}
+				}
+			}()
+
+			start := time.Now()
+			_, changed, deleted, err := watcher.nextChanges(ctx, initial, reconcileCh)
+			elapsed := time.Since(start)
+			close(stopWrites)
+			<-done
+
+			Expect(err).ToNot(HaveOccurred())
+			Expect(changed).To(ConsistOf("main.go"))
+			Expect(deleted).To(BeEmpty())
+			Expect(elapsed).To(BeNumerically("<", 1500*time.Millisecond))
+		})
+
+		It("detects atomic saves (temp file + rename)", func() {
+			writeFile("main.go", "package main\n// v1")
+
+			initial, err := hashDir(workDir)
+			Expect(err).ToNot(HaveOccurred())
+
+			watcher, err := newDirWatcher(workDir, 50*time.Millisecond, 500*time.Millisecond)
+			Expect(err).ToNot(HaveOccurred())
+			defer func() {
+				Expect(watcher.Close()).To(Succeed())
+			}()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			reconcileCh := make(chan time.Time)
+
+			tmpPath := filepath.Join(workDir, ".main.go.tmp")
+			finalPath := filepath.Join(workDir, "main.go")
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				time.Sleep(50 * time.Millisecond)
+				_ = os.WriteFile(tmpPath, []byte("package main\n// atomic-v2"), 0o644)
+				_ = os.Rename(tmpPath, finalPath)
+			}()
+
+			current, changed, deleted, err := watcher.nextChanges(ctx, initial, reconcileCh)
+			<-done
+			Expect(err).ToNot(HaveOccurred())
+			Expect(changed).To(ConsistOf("main.go"))
+			Expect(deleted).To(BeEmpty())
+			Expect(current["main.go"]).ToNot(Equal(initial["main.go"]))
+		})
+
+		It("ignores events for paths matching .gitignore", func() {
+			writeFile(".gitignore", "*.log\n")
+			writeFile("main.go", "package main")
+
+			initial, err := hashDir(workDir)
+			Expect(err).ToNot(HaveOccurred())
+
+			watcher, err := newDirWatcher(workDir, 50*time.Millisecond, 500*time.Millisecond)
+			Expect(err).ToNot(HaveOccurred())
+			defer func() {
+				Expect(watcher.Close()).To(Succeed())
+			}()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			defer cancel()
+			reconcileCh := make(chan time.Time)
+
+			logPath := filepath.Join(workDir, "debug.log")
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				time.Sleep(30 * time.Millisecond)
+				_ = os.WriteFile(logPath, []byte("ignored noise"), 0o644)
+			}()
+
+			_, changed, deleted, err := watcher.nextChanges(ctx, initial, reconcileCh)
+			<-done
+			Expect(err).To(MatchError(context.DeadlineExceeded))
+			Expect(changed).To(BeEmpty())
+			Expect(deleted).To(BeEmpty())
+		})
+
+		It("returns context error when cancelled", func() {
+			writeFile("main.go", "package main")
+
+			initial, err := hashDir(workDir)
+			Expect(err).ToNot(HaveOccurred())
+
+			watcher, err := newDirWatcher(workDir, 50*time.Millisecond, 500*time.Millisecond)
+			Expect(err).ToNot(HaveOccurred())
+			defer func() {
+				Expect(watcher.Close()).To(Succeed())
+			}()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			reconcileCh := make(chan time.Time)
+
+			_, _, _, err = watcher.nextChanges(ctx, initial, reconcileCh)
+			Expect(err).To(MatchError(context.Canceled))
 		})
 	})
 })
