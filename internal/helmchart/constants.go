@@ -20,6 +20,10 @@ const (
 	EpinioStageUnpack             = "unpack"
 	EpinioStageBuild              = "build"
 	EpinioStageDockerfileBuild    = "dockerfile-build"
+	// EpinioStageScripts is the base staging-scripts ConfigMap. When no
+	// builder-specific overlay matches, its scripts are used. It is not an
+	// image allowlist — stage requests only accept admin-defined BuilderImages.
+	EpinioStageScripts = "epinio-stage-scripts"
 )
 
 func Namespace() string {

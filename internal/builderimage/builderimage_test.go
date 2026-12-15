@@ -139,6 +139,66 @@ var _ = Describe("BuilderImage CRUD", func() {
 		})
 	})
 
+	Describe("ImageAllowed", func() {
+		It("returns true when the image matches a registered BuilderImage", func() {
+			fakeRI.ListReturns(&unstructured.UnstructuredList{
+				Items: []unstructured.Unstructured{
+					makeCR("standard", "paketo:jammy", "long", "short"),
+					makeCR("alpha", "alpha:1.0", "", ""),
+				},
+			}, nil)
+
+			ok, err := builderimage.ImageAllowed(ctx, fakeNS, "alpha:1.0")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(ok).To(BeTrue())
+		})
+
+		It("returns false for an unregistered freeform image", func() {
+			fakeRI.ListReturns(&unstructured.UnstructuredList{
+				Items: []unstructured.Unstructured{
+					makeCR("standard", "paketo:jammy", "long", "short"),
+				},
+			}, nil)
+
+			ok, err := builderimage.ImageAllowed(ctx, fakeNS, "evil.example/builder:latest")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(ok).To(BeFalse())
+		})
+
+		It("returns false for an empty image", func() {
+			ok, err := builderimage.ImageAllowed(ctx, fakeNS, "")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(ok).To(BeFalse())
+		})
+
+		It("propagates list errors", func() {
+			fakeRI.ListReturns(nil, errors.New("boom"))
+
+			ok, err := builderimage.ImageAllowed(ctx, fakeNS, "paketo:jammy")
+			Expect(err).To(MatchError("boom"))
+			Expect(ok).To(BeFalse())
+		})
+
+		It("propagates forbidden so callers can fail closed or fall back", func() {
+			fakeRI.ListReturns(
+				nil,
+				k8sapierrors.NewForbidden(
+					schema.GroupResource{
+						Group:    "application.epinio.io",
+						Resource: "builderimages",
+					},
+					"list",
+					errors.New("no rights"),
+				),
+			)
+
+			ok, err := builderimage.ImageAllowed(ctx, fakeNS, "paketo:jammy")
+			Expect(err).To(HaveOccurred())
+			Expect(k8sapierrors.IsForbidden(err)).To(BeTrue())
+			Expect(ok).To(BeFalse())
+		})
+	})
+
 	Describe("List", func() {
 		It("returns all known builder images", func() {
 			fakeRI.ListReturns(&unstructured.UnstructuredList{

@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/dynamic"
 
 	"github.com/epinio/epinio/helpers/cahash"
 	"github.com/epinio/epinio/helpers/kubernetes"
@@ -1080,13 +1081,17 @@ func newJobRun(app stageParam) (*batchv1.Job, *corev1.Secret) {
 				},
 				Spec: corev1.PodSpec{
 					ServiceAccountName: app.HelmValues.ServiceAccountName,
-					InitContainers:     initContainers,
-					Containers:         []corev1.Container{buildContainer},
-					RestartPolicy:      corev1.RestartPolicyNever,
-					Volumes:            volumes,
-					Tolerations:        app.HelmValues.Tolerations,
-					NodeSelector:       app.HelmValues.NodeSelector,
-					Affinity:           &app.HelmValues.Affinity,
+					// Staging runs untrusted build code (buildpacks / Dockerfiles).
+					// Never mount a ServiceAccount token into that pod — even when
+					// operators point staging at a custom SA (defense in depth).
+					AutomountServiceAccountToken: ptr.To(false),
+					InitContainers:               initContainers,
+					Containers:                   []corev1.Container{buildContainer},
+					RestartPolicy:                corev1.RestartPolicyNever,
+					Volumes:                      volumes,
+					Tolerations:                  app.HelmValues.Tolerations,
+					NodeSelector:                 app.HelmValues.NodeSelector,
+					Affinity:                     &app.HelmValues.Affinity,
 				},
 			},
 		},
@@ -1231,6 +1236,59 @@ func getBuilderImage(req models.StageRequest, app *unstructured.Unstructured) (s
 	}
 
 	return builderImage, nil
+}
+
+// ensureAdminDefinedBuilderImage rejects freeform builder images. Only images
+// registered as BuilderImage CRs (or the operator DEFAULT_BUILDER_IMAGE) may
+// be used for buildpack staging.
+func ensureAdminDefinedBuilderImage(
+	ctx context.Context,
+	cluster *kubernetes.Cluster,
+	image string,
+) apierror.APIErrors {
+	client, err := cluster.ClientBuilderImage()
+	if err != nil {
+		return apierror.InternalError(err)
+	}
+	return ensureBuilderImageAllowed(ctx, client, image)
+}
+
+// ensureBuilderImageAllowed is the allowlist check used by stage and source
+// patch. It is separate from ensureAdminDefinedBuilderImage so unit tests can
+// exercise it with a fake BuilderImage client.
+func ensureBuilderImageAllowed(
+	ctx context.Context,
+	client dynamic.NamespaceableResourceInterface,
+	image string,
+) apierror.APIErrors {
+	if image == "" {
+		return apierror.NewBadRequestError("builder image is required")
+	}
+
+	allowed, err := builderimage.ImageAllowed(ctx, client, image)
+	if err != nil {
+		if apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) {
+			if def := viper.GetString("default-builder-image"); def != "" && image == def {
+				return nil
+			}
+			return apierror.NewBadRequestError(
+				"builder image is not permitted",
+			)
+		}
+		return apierror.InternalError(err, "failed to validate builder image")
+	}
+	if allowed {
+		return nil
+	}
+
+	if def := viper.GetString("default-builder-image"); def != "" && image == def {
+		return nil
+	}
+
+	return apierror.NewBadRequestErrorf(
+		"builder image %q is not registered; use an admin-defined BuilderImage or ask an administrator to add it",
+		image,
+	)
 }
 
 // resolveBlobUID returns the blob to stage, in three cases.
@@ -1626,16 +1684,21 @@ func DetermineStagingScripts(ctx context.Context,
 	// Sort the candidates by name to have a deterministic search order
 	slices.SortFunc(candidates, SortByName)
 
-	var fallback *StagingScriptConfig
-
-	// Show the entire ordered list (except fallbacks), also save fallbacks, and show last. NOTE
-	// that this loop excises the fallbacks from the regular list to avoid having to check for
-	// them again when matching.
+	// Match concrete builder patterns only. Do not treat builder:"*" as a
+	// catch-all image allow — freeform images are rejected earlier. When
+	// nothing matches, fall back to the designated base scripts ConfigMap
+	// (helmchart.EpinioStageScripts) so admin-registered non-Paketo builders
+	// still get staging scripts.
 	var matchable []*StagingScriptConfig
+	var fallback *StagingScriptConfig
 	for _, config := range candidates {
+		if config.Name == helmchart.EpinioStageScripts {
+			fallback = config
+		}
 		pattern := config.Builder
 		if pattern == "*" || pattern == "" {
-			fallback = config
+			logger.Infow("locate staging scripts - skip wildcard/empty matcher",
+				"name", config.Name, "match", pattern)
 			continue
 		}
 		logger.Infow("locate staging scripts - found",
@@ -1643,8 +1706,8 @@ func DetermineStagingScripts(ctx context.Context,
 		matchable = append(matchable, config)
 	}
 	if fallback != nil {
-		logger.Infow("locate staging scripts - fallback",
-			"name", fallback.Name, "match", fallback.Builder)
+		logger.Infow("locate staging scripts - base fallback",
+			"name", fallback.Name)
 	}
 
 	// match by pattern
@@ -1812,6 +1875,9 @@ func resolveStagingImagesAndScripts(
 			if builderImage == "" {
 				return "", "", "", nil, apierror.NewBadRequestError("no builder image specified and no default configured")
 			}
+		}
+		if allowErr := ensureAdminDefinedBuilderImage(ctx, cluster, builderImage); allowErr != nil {
+			return "", "", "", nil, allowErr
 		}
 	}
 

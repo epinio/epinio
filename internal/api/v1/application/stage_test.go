@@ -3,16 +3,25 @@ package application
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/epinio/epinio/helpers/kubernetes"
+	"github.com/epinio/epinio/internal/helmchart"
+	"github.com/epinio/epinio/internal/testfakes/k8sdynamic/k8sdynamicfakes"
 	"github.com/epinio/epinio/pkg/api/core/v1/models"
+	"github.com/spf13/viper"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	k8sapierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
 	restclient "k8s.io/client-go/rest"
 )
 
@@ -260,4 +269,223 @@ func TestRecordClonedRevisionSkipsWithoutAClone(t *testing.T) {
 	if len(*bodies) != 0 {
 		t.Fatalf("expected no patches, got %d", len(*bodies))
 	}
+}
+
+// TestStagingJobDoesNotAutomountServiceAccountToken ensures staging pods never
+// receive a ServiceAccount API token. Untrusted build code (custom builder /
+// Dockerfile) must not inherit the Epinio server (or any other) control-plane
+// identity.
+func TestStagingJobDoesNotAutomountServiceAccountToken(t *testing.T) {
+	job, _ := newJobRun(stageParam{
+		AppRef:  models.NewAppRef("app", "workspace"),
+		Stage:   models.NewStage("stage-id"),
+		Scripts: "epinio-stage-scripts",
+		HelmValues: HelmValuesMap{
+			ServiceAccountName: "epinio-server",
+		},
+	})
+
+	automount := job.Spec.Template.Spec.AutomountServiceAccountToken
+	if automount == nil || *automount {
+		t.Fatalf("staging jobs must not automount service account tokens, got %v", automount)
+	}
+}
+
+func builderImageCR(name, image string) unstructured.Unstructured {
+	return unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"metadata": map[string]interface{}{"name": name},
+			"spec": map[string]interface{}{
+				"image": image,
+			},
+		},
+	}
+}
+
+func builderImageFakes(
+	items []unstructured.Unstructured,
+	listErr error,
+) (*k8sdynamicfakes.FakeNamespaceableResourceInterface, *k8sdynamicfakes.FakeResourceInterface) {
+	fakeRI := &k8sdynamicfakes.FakeResourceInterface{}
+	fakeNS := &k8sdynamicfakes.FakeNamespaceableResourceInterface{}
+	fakeNS.NamespaceReturns(fakeRI)
+	if listErr != nil {
+		fakeRI.ListReturns(nil, listErr)
+	} else {
+		fakeRI.ListReturns(&unstructured.UnstructuredList{Items: items}, nil)
+	}
+	return fakeNS, fakeRI
+}
+
+func TestEnsureBuilderImageAllowed(t *testing.T) {
+	ctx := context.Background()
+	prevDefault := viper.GetString("default-builder-image")
+	t.Cleanup(func() { viper.Set("default-builder-image", prevDefault) })
+	viper.Set("default-builder-image", "paketo:jammy")
+
+	t.Run("rejects empty image", func(t *testing.T) {
+		fakeNS, _ := builderImageFakes(nil, nil)
+		err := ensureBuilderImageAllowed(ctx, fakeNS, "")
+		if err == nil || err.FirstStatus() != http.StatusBadRequest {
+			t.Fatalf("expected 400 for empty image, got %v", err)
+		}
+	})
+
+	t.Run("allows registered BuilderImage", func(t *testing.T) {
+		fakeNS, _ := builderImageFakes([]unstructured.Unstructured{
+			builderImageCR("standard", "paketo:jammy"),
+			builderImageCR("alpha", "alpha:1.0"),
+		}, nil)
+		if err := ensureBuilderImageAllowed(ctx, fakeNS, "alpha:1.0"); err != nil {
+			t.Fatalf("expected allow for registered image, got %v", err)
+		}
+	})
+
+	t.Run("rejects freeform unregistered image", func(t *testing.T) {
+		fakeNS, _ := builderImageFakes([]unstructured.Unstructured{
+			builderImageCR("standard", "paketo:jammy"),
+		}, nil)
+		err := ensureBuilderImageAllowed(ctx, fakeNS, "evil.example/builder:latest")
+		if err == nil || err.FirstStatus() != http.StatusBadRequest {
+			t.Fatalf("expected 400 for freeform image, got %v", err)
+		}
+		if !strings.Contains(err.Errors()[0].Title, "not registered") {
+			t.Fatalf("expected not-registered message, got %q", err.Errors()[0].Title)
+		}
+	})
+
+	t.Run("allows operator default when not in CR list", func(t *testing.T) {
+		fakeNS, _ := builderImageFakes(nil, nil)
+		if err := ensureBuilderImageAllowed(ctx, fakeNS, "paketo:jammy"); err != nil {
+			t.Fatalf("expected allow for DEFAULT_BUILDER_IMAGE, got %v", err)
+		}
+	})
+
+	t.Run("forbidden list allows only operator default", func(t *testing.T) {
+		forbidden := k8sapierrors.NewForbidden(
+			schema.GroupResource{
+				Group:    "application.epinio.io",
+				Resource: "builderimages",
+			},
+			"list",
+			errors.New("no rights"),
+		)
+		fakeNS, _ := builderImageFakes(nil, forbidden)
+
+		if err := ensureBuilderImageAllowed(ctx, fakeNS, "paketo:jammy"); err != nil {
+			t.Fatalf("expected allow for default under forbidden, got %v", err)
+		}
+
+		err := ensureBuilderImageAllowed(ctx, fakeNS, "evil.example/builder:latest")
+		if err == nil || err.FirstStatus() != http.StatusBadRequest {
+			t.Fatalf("expected 400 for freeform under forbidden, got %v", err)
+		}
+		if !strings.Contains(err.Errors()[0].Title, "not permitted") {
+			t.Fatalf("expected not-permitted message, got %q", err.Errors()[0].Title)
+		}
+	})
+
+	t.Run("propagates unexpected list errors", func(t *testing.T) {
+		fakeNS, _ := builderImageFakes(nil, errors.New("boom"))
+		err := ensureBuilderImageAllowed(ctx, fakeNS, "paketo:jammy")
+		if err == nil || err.FirstStatus() != http.StatusInternalServerError {
+			t.Fatalf("expected 500 for list failure, got %v", err)
+		}
+	})
+}
+
+func stagingScriptsConfigMap(name, namespace, builder string) *corev1.ConfigMap {
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: namespace,
+			Labels: map[string]string{
+				"app.kubernetes.io/component": "epinio-staging",
+			},
+		},
+		Data: map[string]string{
+			"builder":       builder,
+			"userID":        "1000",
+			"groupID":       "1000",
+			"env":           "{}",
+			"downloadImage": "download:1",
+			"unpackImage":   "unpack:1",
+		},
+	}
+}
+
+func TestDetermineStagingScripts(t *testing.T) {
+	ctx := context.Background()
+	ns := "epinio"
+
+	t.Run("matches concrete builder pattern", func(t *testing.T) {
+		cluster := &kubernetes.Cluster{
+			Kubectl: k8sfake.NewSimpleClientset(
+				stagingScriptsConfigMap(helmchart.EpinioStageScripts, ns, "paketo*"),
+				stagingScriptsConfigMap("custom-scripts", ns, "custom.example/*"),
+			),
+		}
+
+		cfg, err := DetermineStagingScripts(ctx, cluster, ns, "custom.example/builder:1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Name != "custom-scripts" {
+			t.Fatalf("expected custom-scripts match, got %q", cfg.Name)
+		}
+	})
+
+	t.Run("skips wildcard matcher and uses named fallback", func(t *testing.T) {
+		// Historical chart shipped builder:"*" on the base ConfigMap. That
+		// must not act as a catch-all allow; it only remains the fallback
+		// when nothing else matches.
+		base := stagingScriptsConfigMap(helmchart.EpinioStageScripts, ns, "*")
+		cluster := &kubernetes.Cluster{
+			Kubectl: k8sfake.NewSimpleClientset(base),
+		}
+
+		cfg, err := DetermineStagingScripts(
+			ctx,
+			cluster,
+			ns,
+			"evil.example/builder:latest",
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Name != helmchart.EpinioStageScripts {
+			t.Fatalf("expected named fallback %q, got %q",
+				helmchart.EpinioStageScripts, cfg.Name)
+		}
+	})
+
+	t.Run("skips empty builder matcher", func(t *testing.T) {
+		cluster := &kubernetes.Cluster{
+			Kubectl: k8sfake.NewSimpleClientset(
+				stagingScriptsConfigMap("empty-matcher", ns, ""),
+				stagingScriptsConfigMap(helmchart.EpinioStageScripts, ns, "paketo*"),
+			),
+		}
+
+		cfg, err := DetermineStagingScripts(ctx, cluster, ns, "other:1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Name != helmchart.EpinioStageScripts {
+			t.Fatalf("expected fallback, got %q", cfg.Name)
+		}
+	})
+
+	t.Run("errors when only a non-base wildcard exists", func(t *testing.T) {
+		cluster := &kubernetes.Cluster{
+			Kubectl: k8sfake.NewSimpleClientset(
+				stagingScriptsConfigMap("legacy-wildcard", ns, "*"),
+			),
+		}
+
+		_, err := DetermineStagingScripts(ctx, cluster, ns, "anything:1")
+		if err == nil || !strings.Contains(err.Error(), "no matches, no fallback") {
+			t.Fatalf("expected no-fallback error, got %v", err)
+		}
+	})
 }

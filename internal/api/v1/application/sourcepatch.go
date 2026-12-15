@@ -318,6 +318,9 @@ func buildAndPatch(
 			}
 			builderImage = resolvedBuilderImage
 		}
+		if allowErr := ensureAdminDefinedBuilderImage(ctx, cluster, builderImage); allowErr != nil {
+			return models.StageResponse{}, stageParam{}, allowErr
+		}
 	}
 
 	var config *StagingScriptConfig

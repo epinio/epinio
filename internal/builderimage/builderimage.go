@@ -26,6 +26,32 @@ import (
 	"k8s.io/client-go/dynamic"
 )
 
+// ImageAllowed reports whether image exactly matches spec.image on a
+// BuilderImage CR. Empty image is never allowed. List permission errors are
+// returned to the caller so they can decide fail-closed vs env fallback.
+func ImageAllowed(
+	ctx context.Context,
+	client dynamic.NamespaceableResourceInterface,
+	image string,
+) (bool, error) {
+	if image == "" {
+		return false, nil
+	}
+
+	builderimages, err := List(ctx, client)
+	if err != nil {
+		return false, err
+	}
+
+	for _, candidate := range builderimages {
+		if candidate.Image == image {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
 // Default returns the default BuilderImage. If more than one resource is
 // marked as default, the one with the lexicographically smallest name wins.
 // It returns nil when no default is configured.
