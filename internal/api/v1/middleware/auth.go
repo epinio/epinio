@@ -82,12 +82,27 @@ func authorization(c *gin.Context, label string, allowed []string) {
 		return
 	}
 
-	// extract the resources
-	resourceName := c.Param(label)
-	var resourceNames []string
-	resourceNames, found := c.GetQueryArray(label + "s[]")
-	if !found {
+	// Collect every namespace this request may touch and authorize all of them.
+	//
+	// Most handlers act on the :namespace path param. NamespaceBatchDelete (and
+	// similar) act on the optional namespaces[] query list instead.
+	//
+	// Previously, a present namespaces[] query replaced the path check. A caller
+	// could put an unauthorized namespace in the path (what the handler uses) and
+	// an authorized one in namespaces[] (what auth checked). Always authorize
+	// the path when set, and also every namespaces[] value when present; never
+	// let the query replace the path.
+	resourceNames := make([]string, 0, 1)
+	if resourceName := c.Param(label); resourceName != "" {
 		resourceNames = append(resourceNames, resourceName)
+	}
+	if queryNames, found := c.GetQueryArray(label + "s[]"); found {
+		resourceNames = append(resourceNames, queryNames...)
+	}
+	// Non-namespaced routes still hit this middleware with neither path nor
+	// query; keep the previous empty-resource behavior (permitted).
+	if len(resourceNames) == 0 {
+		resourceNames = append(resourceNames, "")
 	}
 
 	for _, rsrc := range resourceNames {

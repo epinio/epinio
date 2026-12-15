@@ -102,5 +102,67 @@ var _ = Describe("Authorization Middleware", func() {
 				Expect(w.Code).To(Equal(http.StatusOK))
 			})
 		})
+
+		// namespaces[] must not replace :namespace authorization.
+		When("path and namespaces[] query disagree", func() {
+			BeforeEach(func() {
+				url = "http://url.com/namespaces/another-workspace/applications?namespaces[]=workspace"
+			})
+
+			It("denies when path namespace is unauthorized even if query is allowed", func() {
+				c.Params = []gin.Param{{Key: "namespace", Value: "another-workspace"}}
+
+				middleware.NamespaceAuthorization(c)
+				Expect(w.Code).To(Equal(http.StatusForbidden))
+			})
+		})
+
+		When("path is allowed but namespaces[] includes an unauthorized namespace", func() {
+			BeforeEach(func() {
+				url = "http://url.com/namespaces/workspace/applications?namespaces[]=another-workspace"
+			})
+
+			It("denies access", func() {
+				c.Params = []gin.Param{{Key: "namespace", Value: "workspace"}}
+
+				middleware.NamespaceAuthorization(c)
+				Expect(w.Code).To(Equal(http.StatusForbidden))
+			})
+		})
+
+		When("path and namespaces[] both name an allowed namespace", func() {
+			BeforeEach(func() {
+				url = "http://url.com/namespaces/workspace/applications?namespaces[]=workspace"
+			})
+
+			It("allows access", func() {
+				c.Params = []gin.Param{{Key: "namespace", Value: "workspace"}}
+
+				middleware.NamespaceAuthorization(c)
+				Expect(w.Code).To(Equal(http.StatusOK))
+			})
+		})
+
+		When("only namespaces[] is present like NamespaceBatchDelete", func() {
+			It("allows an authorized namespace in the query", func() {
+				url = "http://url.com/namespaces?namespaces[]=workspace"
+				req, err := http.NewRequest(http.MethodDelete, url, nil)
+				Expect(err).ToNot(HaveOccurred())
+				c.Request = req.Clone(ctx)
+
+				middleware.NamespaceAuthorization(c)
+				Expect(w.Code).To(Equal(http.StatusOK))
+			})
+
+			It("denies an unauthorized namespace in the query", func() {
+				url = "http://url.com/namespaces?namespaces[]=another-workspace"
+				req, err := http.NewRequest(http.MethodDelete, url, nil)
+				Expect(err).ToNot(HaveOccurred())
+				c.Request = req.Clone(ctx)
+
+				middleware.NamespaceAuthorization(c)
+				Expect(w.Code).To(Equal(http.StatusForbidden))
+			})
+		})
 	})
 })
