@@ -138,10 +138,26 @@ func (s *AuthService) GetUserByUsername(ctx context.Context, username string) (U
 	logger := helpers.Logger.With("component", "AuthService")
 	logger.Debugw("GetUserByUsername", "username", username)
 
+	if user, found, conflict, cacheHit := usersListCache.findUser(username); cacheHit {
+		if conflict {
+			logger.Debugw("user defined multiple times", "user", username)
+			return User{}, ErrUsernameConflict
+		}
+		if found {
+			return user, nil
+		}
+		// Trust negatives from a fresh LIST so unknown-username sprays cannot
+		// force a Kubernetes LIST per attempt. Newly created users become
+		// visible after the list cache TTL (or sooner via SaveUser/UpdateUser).
+		logger.Debugw("user not found (cached)")
+		return User{}, ErrUserNotFound
+	}
+
 	users, counts, err := s.GetUsers(ctx)
 	if err != nil {
 		return User{}, errors.Wrap(err, "error getting users")
 	}
+	usersListCache.setUsers(users, counts)
 
 	for _, user := range users {
 		if user.Username == username {
@@ -151,11 +167,9 @@ func (s *AuthService) GetUserByUsername(ctx context.Context, username string) (U
 
 	// user not found. check if this was because it was filtered out by GetUsers() due to
 	// conflicting definitions for it.
-
-	count, ok := counts[username]
-	if ok && (count > 1) {
+	count, found := counts[username]
+	if found && (count > 1) {
 		logger.Debugw("user defined multiple times", "user", username, "count", count)
-
 		return User{}, ErrUsernameConflict
 	}
 
@@ -176,6 +190,7 @@ func (s *AuthService) SaveUser(ctx context.Context, user User) (User, error) {
 		return User{}, err
 	}
 
+	usersListCache.invalidate()
 	logger.Debugw("user saved")
 
 	return newUserFromSecret(*createdUserSecret), nil
@@ -202,6 +217,7 @@ func (s *AuthService) UpdateUser(ctx context.Context, user User) (User, error) {
 	}
 	updatedUser := newUserFromSecret(*updatedUserSecret)
 
+	usersListCache.invalidate()
 	logger.Debugw("user updated")
 
 	return updatedUser, nil

@@ -29,8 +29,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-var r *rand.Rand
-
 var _ = Describe("Auth users", func() {
 
 	var authService *auth.AuthService
@@ -52,8 +50,6 @@ var _ = Describe("Auth users", func() {
 	}
 
 	BeforeEach(func() {
-		r = rand.New(rand.NewSource(time.Now().UnixNano()))
-
 		fakeSecret = &authfakes.FakeSecretInterface{}
 		fakeConfigMap = &authfakes.FakeConfigMapInterface{}
 
@@ -213,10 +209,12 @@ func newUserSecret(username, password, role, namespaces string) corev1.Secret {
 }
 
 func newRandomDate() time.Time {
+	// Use the package math/rand global source (auto-seeded) so helpers do not
+	// depend on Describe/BeforeEach initialization order.
 	min := time.Date(1970, 1, 0, 0, 0, 0, 0, time.UTC).Unix()
 	max := time.Now().Unix()
 	delta := max - min
 
-	sec := r.Int63n(delta) + min
+	sec := rand.Int63n(delta) + min
 	return time.Unix(sec, 0)
 }
