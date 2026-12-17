@@ -585,11 +585,11 @@ var _ = Describe("Configurations API Application Endpoints", LConfiguration, fun
 					oldPodNames, err := getPodNames(namespace, app1)
 					Expect(err).ToNot(HaveOccurred())
 
-					response, err := env.Curl("PUT", fmt.Sprintf("%s%s/namespaces/%s/configurations/%s",
-						serverURL, api.Root, namespace, svc1), strings.NewReader(changeRequest))
-					Expect(err).ToNot(HaveOccurred())
-					Expect(response).ToNot(BeNil())
-					Expect(response.StatusCode).To(Equal(http.StatusOK))
+					bodyBytes, statusCode := curl("PUT",
+						fmt.Sprintf("%s%s/namespaces/%s/configurations/%s",
+							serverURL, api.Root, namespace, svc1),
+						strings.NewReader(changeRequest))
+					waitForRedeploys(namespace, bodyBytes, statusCode)
 
 					var newPodNames []string
 					// Wait until only one pod exists (restart is finished)
@@ -604,11 +604,11 @@ var _ = Describe("Configurations API Application Endpoints", LConfiguration, fun
 					oldPodNames, err = getPodNames(namespace, app1)
 					Expect(err).ToNot(HaveOccurred())
 
-					response, err = env.Curl("PUT", fmt.Sprintf("%s%s/namespaces/%s/configurations/%s",
-						serverURL, api.Root, namespace, svc1), strings.NewReader(changeRequest))
-					Expect(err).ToNot(HaveOccurred())
-					Expect(response).ToNot(BeNil())
-					Expect(response.StatusCode).To(Equal(http.StatusOK))
+					bodyBytes, statusCode = curl("PUT",
+						fmt.Sprintf("%s%s/namespaces/%s/configurations/%s",
+							serverURL, api.Root, namespace, svc1),
+						strings.NewReader(changeRequest))
+					waitForRedeploys(namespace, bodyBytes, statusCode)
 
 					Consistently(func() []string {
 						newPodNames, err := getPodNames(namespace, app1)

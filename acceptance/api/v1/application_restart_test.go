@@ -57,7 +57,10 @@ var _ = Describe("AppRestart Endpoint", LApplication, func() {
 			serverURL, v1.Root, namespace, app1), strings.NewReader(""))
 		Expect(err).ToNot(HaveOccurred())
 		Expect(response).ToNot(BeNil())
-		Expect(response.StatusCode).To(Equal(http.StatusOK))
+		defer response.Body.Close()
+		bodyBytes, err := io.ReadAll(response.Body)
+		Expect(err).ToNot(HaveOccurred())
+		waitForAppOperation(namespace, app1, bodyBytes, response.StatusCode)
 
 		// Wait until pod changes name (restart is finished)
 		Eventually(func() []string {

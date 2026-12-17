@@ -1346,7 +1346,10 @@ var _ = Describe("Services", LService, func() {
 			body, err := json.Marshal(request)
 			Expect(err).ToNot(HaveOccurred())
 
-			endpoint := fmt.Sprintf("%s%s/%s", serverURL, apiv1.Root,
+			// serverURL comes from the ingress host and carries no port.
+			endpoint := fmt.Sprintf("%s%s/%s",
+				testenv.AppRouteWithPort(serverURL),
+				apiv1.Root,
 				apiv1.Routes.Path("ServiceReplace", namespace, service))
 			response, err := env.Curl("PUT", endpoint,
 				strings.NewReader(string(body)))

@@ -118,6 +118,48 @@ func startedOperation(bodyBytes []byte, statusCode int) models.AppOperation {
 	return op
 }
 
+// waitForRedeploys decodes a redeploy response and waits for every
+// operation it started to succeed. A 200 means nothing was redeployed.
+func waitForRedeploys(
+	namespace string,
+	bodyBytes []byte,
+	statusCode int,
+) models.OperationsResponse {
+	GinkgoHelper()
+
+	if statusCode == http.StatusOK {
+		return models.OperationsResponse{}
+	}
+	Expect(statusCode).To(Equal(http.StatusAccepted), string(bodyBytes))
+
+	resp := fromJSON[models.OperationsResponse](bodyBytes)
+	for _, op := range resp.Operations {
+		done := waitForOperation(namespace, op.App.Name, op.ID)
+		Expect(done.Phase).
+			To(Equal(models.OperationSucceeded), done.Error)
+	}
+
+	return resp
+}
+
+// waitForAppOperation waits for the operation a 202 response started to
+// succeed. A 200 means the request finished without one.
+func waitForAppOperation(
+	namespace, app string,
+	bodyBytes []byte,
+	statusCode int,
+) {
+	GinkgoHelper()
+
+	if statusCode == http.StatusOK {
+		return
+	}
+
+	op := startedOperation(bodyBytes, statusCode)
+	done := waitForOperation(namespace, app, op.ID)
+	Expect(done.Phase).To(Equal(models.OperationSucceeded), done.Error)
+}
+
 // deployApplication deploys and waits for the deploy to succeed.
 func deployApplication(
 	namespace string,
