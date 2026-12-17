@@ -28,27 +28,34 @@ var _ = Describe("AuthThrottle", func() {
 	})
 
 	It("does not back off before the threshold", func() {
-		start := time.Now()
+		var sleeps []time.Duration
+		throttle.SetSleep(func(d time.Duration) { sleeps = append(sleeps, d) })
+
 		for i := 0; i < 3; i++ {
 			throttle.Failure("alice")
-			throttle.ApplyBackoff("alice")
+			Expect(throttle.ApplyBackoff("alice")).To(BeTrue())
 		}
-		Expect(time.Since(start)).To(BeNumerically("<", 30*time.Millisecond))
+		Expect(sleeps).To(BeEmpty())
 		Expect(throttle.Failures("alice")).To(Equal(3))
 	})
 
 	It("backs off after the threshold", func() {
+		var sleeps []time.Duration
+		throttle.SetSleep(func(d time.Duration) { sleeps = append(sleeps, d) })
+
 		for i := 0; i < 3; i++ {
 			throttle.Failure("bob")
 		}
 
-		start := time.Now()
 		throttle.Failure("bob")
-		throttle.ApplyBackoff("bob")
-		Expect(time.Since(start)).To(BeNumerically(">=", 10*time.Millisecond))
+		Expect(throttle.ApplyBackoff("bob")).To(BeTrue())
+		Expect(sleeps).To(Equal([]time.Duration{10 * time.Millisecond}))
 	})
 
 	It("clears state on success so correct credentials are not blocked", func() {
+		var sleeps []time.Duration
+		throttle.SetSleep(func(d time.Duration) { sleeps = append(sleeps, d) })
+
 		for i := 0; i < 5; i++ {
 			throttle.Failure("carol")
 		}
@@ -57,10 +64,9 @@ var _ = Describe("AuthThrottle", func() {
 		throttle.Success("carol")
 		Expect(throttle.Failures("carol")).To(Equal(0))
 
-		start := time.Now()
 		throttle.Failure("carol")
-		throttle.ApplyBackoff("carol")
-		Expect(time.Since(start)).To(BeNumerically("<", 30*time.Millisecond))
+		Expect(throttle.ApplyBackoff("carol")).To(BeTrue())
+		Expect(sleeps).To(BeEmpty())
 	})
 
 	It("tracks usernames independently", func() {
@@ -81,19 +87,93 @@ var _ = Describe("AuthThrottle", func() {
 		Expect(limited.Size()).To(BeNumerically("<=", 4096))
 	})
 
-	It("does not evict an actively throttled username when the map is full", func() {
+	It("drops the oldest entry when the map is full so new usernames stay throttled", func() {
 		limited := auth.NewAuthThrottle(3, time.Millisecond, time.Millisecond)
+		limited.SetMaxEntries(3)
 
-		for i := 0; i < 5; i++ {
-			limited.Failure("admin")
-		}
-		Expect(limited.Failures("admin")).To(Equal(5))
+		now := time.Unix(0, 0)
+		limited.SetNow(func() time.Time { return now })
 
-		for i := 0; i < 5000; i++ {
-			limited.Failure(fmt.Sprintf("spray-%d", i))
-		}
+		limited.Failure("oldest")
+		now = now.Add(time.Second)
+		limited.Failure("middle")
+		now = now.Add(time.Second)
+		limited.Failure("newest")
+		Expect(limited.Size()).To(Equal(3))
 
-		Expect(limited.Failures("admin")).To(Equal(5))
-		Expect(limited.Size()).To(BeNumerically("<=", 4096))
+		now = now.Add(time.Second)
+		limited.Failure("incoming")
+
+		Expect(limited.Failures("oldest")).To(Equal(0))
+		Expect(limited.Failures("middle")).To(Equal(1))
+		Expect(limited.Failures("newest")).To(Equal(1))
+		Expect(limited.Failures("incoming")).To(Equal(1))
+		Expect(limited.Size()).To(Equal(3))
+	})
+
+	DescribeTable("records requested sleep durations through the injected sleep field",
+		func(failures int, want []time.Duration) {
+			t := auth.NewAuthThrottle(3, 500*time.Millisecond, 8*time.Second)
+			var sleeps []time.Duration
+			t.SetSleep(func(d time.Duration) { sleeps = append(sleeps, d) })
+
+			for i := 0; i < failures; i++ {
+				t.Failure("table-user")
+				Expect(t.ApplyBackoff("table-user")).To(BeTrue())
+			}
+			Expect(sleeps).To(Equal(want))
+		},
+		Entry("at threshold", 3, nil),
+		Entry("one over threshold", 4, []time.Duration{500 * time.Millisecond}),
+		Entry("two over threshold", 5, []time.Duration{500 * time.Millisecond, 1 * time.Second}),
+		Entry("three over threshold", 6, []time.Duration{500 * time.Millisecond, 1 * time.Second, 2 * time.Second}),
+		Entry("caps at max", 8, []time.Duration{
+			500 * time.Millisecond,
+			1 * time.Second,
+			2 * time.Second,
+			4 * time.Second,
+			8 * time.Second,
+		}),
+	)
+
+	It("expires entries with an injected clock", func() {
+		t := auth.NewAuthThrottle(3, time.Millisecond, time.Millisecond)
+		t.SetStateTTL(time.Minute)
+
+		now := time.Unix(100, 0)
+		t.SetNow(func() time.Time { return now })
+
+		t.Failure("stale")
+		Expect(t.Failures("stale")).To(Equal(1))
+
+		now = now.Add(2 * time.Minute)
+		t.Failure("fresh")
+		Expect(t.Failures("stale")).To(Equal(0))
+		Expect(t.Failures("fresh")).To(Equal(1))
+	})
+
+	It("returns false from ApplyBackoff when all backoff slots are busy", func() {
+		t := auth.NewAuthThrottle(1, time.Hour, time.Hour)
+		t.SetBackoffSlotCapacity(1)
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		t.SetSleep(func(time.Duration) {
+			close(started)
+			<-release
+		})
+
+		t.Failure("flood")
+		t.Failure("flood") // past threshold 1
+
+		done := make(chan bool, 1)
+		go func() {
+			done <- t.ApplyBackoff("flood")
+		}()
+
+		Eventually(started).Should(BeClosed())
+		Expect(t.ApplyBackoff("flood")).To(BeFalse())
+		close(release)
+		Expect(<-done).To(BeTrue())
 	})
 })

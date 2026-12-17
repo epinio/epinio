@@ -23,9 +23,9 @@ import (
 // server.autoscaling.maxReplicas).
 //
 // authFailMaxBackoffers caps concurrent time.Sleep calls during backoff. Above
-// that cap the 401 is still returned but the sleep is skipped, so a flood can
-// temporarily weaken delay-based throttling while protecting the process from
-// unbounded sleeping goroutines.
+// that cap ApplyBackoff returns false without sleeping so callers can fail
+// closed for throttled usernames without doing password work, while protecting
+// the process from unbounded sleeping goroutines.
 const (
 	AuthFailThreshold = 3
 	AuthBackoffBase   = 500 * time.Millisecond
@@ -38,7 +38,8 @@ const (
 
 // BasicAuthFailures tracks consecutive basic-auth failures per username.
 // Successful authentication clears the entry. While a username is throttled,
-// correct credentials are still accepted (backoff applies only to failures).
+// correct credentials are still accepted after the backoff delay when a slot
+// is available (backoff runs before password verification).
 var BasicAuthFailures = NewAuthThrottle(AuthFailThreshold, AuthBackoffBase, AuthBackoffMax)
 
 // AuthThrottle applies exponential backoff after repeated auth failures for a username.
@@ -50,6 +51,7 @@ type AuthThrottle struct {
 	max          time.Duration
 	stateTTL     time.Duration
 	maxEntries   int
+	now          func() time.Time
 	sleep        func(time.Duration)
 	backoffSlots chan struct{}
 }
@@ -68,9 +70,48 @@ func NewAuthThrottle(threshold int, base, max time.Duration) *AuthThrottle {
 		max:          max,
 		stateTTL:     authFailStateTTL,
 		maxEntries:   authFailMaxEntries,
+		now:          time.Now,
 		sleep:        time.Sleep,
 		backoffSlots: make(chan struct{}, authFailMaxBackoffers),
 	}
+}
+
+// SetSleep replaces the sleep function (for tests).
+func (t *AuthThrottle) SetSleep(sleep func(time.Duration)) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.sleep = sleep
+}
+
+// SetNow replaces the clock (for tests).
+func (t *AuthThrottle) SetNow(now func() time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.now = now
+}
+
+// SetMaxEntries overrides the tracked-username cap (for tests).
+func (t *AuthThrottle) SetMaxEntries(max int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.maxEntries = max
+}
+
+// SetStateTTL overrides the per-entry TTL (for tests).
+func (t *AuthThrottle) SetStateTTL(ttl time.Duration) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.stateTTL = ttl
+}
+
+// SetBackoffSlotCapacity replaces the concurrent-backoff semaphore (for tests).
+func (t *AuthThrottle) SetBackoffSlotCapacity(n int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if n < 1 {
+		n = 1
+	}
+	t.backoffSlots = make(chan struct{}, n)
 }
 
 // Failure records a failed authentication attempt for username.
@@ -78,18 +119,15 @@ func (t *AuthThrottle) Failure(username string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	now := time.Now()
+	now := t.now()
 	t.pruneLocked(now)
 
 	state, ok := t.states[username]
 	if !ok {
 		if len(t.states) >= t.maxEntries {
-			// Prefer dropping brand-new spray names over evicting established
-			// (especially actively throttled) counters. That blocks an attacker
-			// from flushing a victim's failure state via unique-username flood.
-			if !t.evictColdLocked() {
-				return
-			}
+			// Always make room by dropping the oldest entry so new usernames
+			// keep being throttled when the map is full.
+			t.evictOldestLocked()
 		}
 		state = &authFailState{}
 		t.states[username] = state
@@ -105,21 +143,31 @@ func (t *AuthThrottle) Success(username string) {
 	delete(t.states, username)
 }
 
+// IsThrottled reports whether username has already exceeded the failure threshold.
+func (t *AuthThrottle) IsThrottled(username string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	state, ok := t.states[username]
+	return ok && state.failures > t.threshold
+}
+
 // ApplyBackoff sleeps when username has exceeded the failure threshold.
-// Concurrent sleeps are capped so unauthenticated traffic cannot pile up
-// goroutines. If the cap is reached the 401 is still returned without waiting.
-func (t *AuthThrottle) ApplyBackoff(username string) {
+// It returns true when no delay was needed or the delay completed. It returns
+// false when a delay was required but all backoff slots were busy; callers can
+// then reject throttled usernames without doing password work.
+func (t *AuthThrottle) ApplyBackoff(username string) bool {
 	delay := t.backoffDuration(username)
 	if delay <= 0 {
-		return
+		return true
 	}
 
 	select {
 	case t.backoffSlots <- struct{}{}:
 		defer func() { <-t.backoffSlots }()
 		t.sleep(delay)
+		return true
 	default:
-		// Too many concurrent backoffs; skip sleep to bound resource use.
+		return false
 	}
 }
 
@@ -178,25 +226,19 @@ func (t *AuthThrottle) pruneLocked(now time.Time) {
 	}
 }
 
-// evictColdLocked removes the oldest entry that is not yet past the throttle
-// threshold. Returns false when only actively throttled entries remain.
-func (t *AuthThrottle) evictColdLocked() bool {
-	var coldKey string
-	var coldTime time.Time
+// evictOldestLocked removes the least-recently-updated entry. Caller must hold t.mu.
+func (t *AuthThrottle) evictOldestLocked() {
+	var oldestKey string
+	var oldestTime time.Time
 	found := false
 	for username, state := range t.states {
-		if state.failures > t.threshold {
-			continue
-		}
-		if !found || state.updated.Before(coldTime) {
-			coldKey = username
-			coldTime = state.updated
+		if !found || state.updated.Before(oldestTime) {
+			oldestKey = username
+			oldestTime = state.updated
 			found = true
 		}
 	}
-	if !found {
-		return false
+	if found {
+		delete(t.states, oldestKey)
 	}
-	delete(t.states, coldKey)
-	return true
 }

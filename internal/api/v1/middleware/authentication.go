@@ -51,7 +51,7 @@ func Authentication(ctx *gin.Context) {
 	var authError apierrors.APIErrors
 
 	if strings.HasPrefix(authorizationHeader, "Basic ") {
-		user, authError = basicAuthentication(ctx, authService)
+		user, authError = basicAuthentication(ctx, authService, auth.BasicAuthFailures)
 	} else if strings.HasPrefix(authorizationHeader, "Bearer ") {
 		user, authError = oidcAuthentication(ctx)
 	} else {
@@ -82,13 +82,40 @@ func Authentication(ctx *gin.Context) {
 }
 
 // basicAuthUnauthorized is the single failure response for basic auth so callers
-// cannot distinguish unknown usernames from bad passwords.
+// cannot distinguish unknown usernames from bad passwords or infra lookup noise.
 func basicAuthUnauthorized() apierrors.APIErrors {
 	return apierrors.NewAPIError("wrong user or password", http.StatusUnauthorized)
 }
 
-// basicAuthentication performs the Basic Authentication
-func basicAuthentication(ctx *gin.Context, authService *auth.AuthService) (auth.User, apierrors.APIErrors) {
+// userFinder is the lookup surface basic auth needs (AuthService satisfies it).
+type userFinder interface {
+	GetUserByUsername(ctx context.Context, username string) (auth.User, error)
+}
+
+// comparePassword is bcrypt by default; tests may replace it with a fake.
+var comparePassword = bcrypt.CompareHashAndPassword
+
+// SetComparePasswordForTest replaces the password comparer (for tests).
+func SetComparePasswordForTest(fn func(hashedPassword, password []byte) error) {
+	if fn == nil {
+		comparePassword = bcrypt.CompareHashAndPassword
+		return
+	}
+	comparePassword = fn
+}
+
+// BasicAuthenticationForTest exposes basicAuthentication for unit tests.
+func BasicAuthenticationForTest(ctx *gin.Context, authService userFinder, failures *auth.AuthThrottle) (auth.User, apierrors.APIErrors) {
+	return basicAuthentication(ctx, authService, failures)
+}
+
+// basicAuthentication performs the Basic Authentication.
+//
+// Backoff runs before password verification for already-throttled usernames.
+// When every backoff slot is busy, throttled usernames are rejected without a
+// password check. When a slot is available, correct credentials still succeed
+// after the delay.
+func basicAuthentication(ctx *gin.Context, authService userFinder, failures *auth.AuthThrottle) (auth.User, apierrors.APIErrors) {
 	logger := requestctx.Logger(ctx.Request.Context()).With("component", "basicAuthentication")
 	logger.Debugw("starting Basic Authentication")
 
@@ -98,32 +125,38 @@ func basicAuthentication(ctx *gin.Context, authService *auth.AuthService) (auth.
 		return auth.User{}, apierrors.NewInternalError("Couldn't extract user or password from the auth header")
 	}
 
+	throttled := failures.IsThrottled(username)
+	if throttled {
+		if !failures.ApplyBackoff(username) {
+			// All backoff slots are full: fail closed without password work.
+			return auth.User{}, basicAuthUnauthorized()
+		}
+	}
+
 	user, err := authService.GetUserByUsername(ctx, username)
 	if err != nil {
-		// Only "user not found" is a credential failure. Infra / conflict errors
-		// must not look like bad passwords or feed the auth throttle.
-		// Use a fixed client message — InternalError(err) would leak kube details.
+		// Infra / conflict errors must not leak details or look different from
+		// a bad password to callers. They also must not feed the auth throttle.
 		if !errors.Is(err, auth.ErrUserNotFound) {
 			logger.Errorw("user lookup failed", "username", username, "error", err)
-			return auth.User{}, apierrors.NewInternalError("user lookup failed")
+			return auth.User{}, basicAuthUnauthorized()
 		}
 
 		// Equalize timing with the known-user failure path.
-		_ = bcrypt.CompareHashAndPassword(auth.DummyPasswordHash(), []byte(password))
-		auth.BasicAuthFailures.Failure(username)
-		auth.BasicAuthFailures.ApplyBackoff(username)
+		_ = comparePassword(auth.DummyPasswordHash(), []byte(password))
+		failures.Failure(username)
 		return auth.User{}, basicAuthUnauthorized()
 	}
 
-	err = bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(password))
+	err = comparePassword([]byte(user.Password), []byte(password))
 	if err != nil {
-		auth.BasicAuthFailures.Failure(username)
-		auth.BasicAuthFailures.ApplyBackoff(username)
+		failures.Failure(username)
 		return auth.User{}, basicAuthUnauthorized()
 	}
 
-	// Correct credentials always succeed, even if the username was recently throttled.
-	auth.BasicAuthFailures.Success(username)
+	// Correct credentials succeed here only when a backoff slot was available
+	// above (or the username was not throttled). Saturation rejects earlier.
+	failures.Success(username)
 
 	// if user has roles return
 	if len(user.Roles) > 0 {

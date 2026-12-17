@@ -15,6 +15,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/epinio/epinio/internal/auth"
 	"github.com/epinio/epinio/internal/auth/authfakes"
@@ -84,5 +85,48 @@ var _ = Describe("GetUserByUsername cache", func() {
 		_, err := authService.GetUserByUsername(context.Background(), "admin")
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("list failed"))
+	})
+
+	It("expires the warm list with an injected clock", func() {
+		fakeSecret.ListReturns(&corev1.SecretList{
+			Items: []corev1.Secret{
+				newUserSecret("admin", "password", "admin", ""),
+			},
+		}, nil)
+
+		now := time.Unix(1_000, 0)
+		auth.SetUsersListCacheClock(func() time.Time { return now })
+		DeferCleanup(func() { auth.SetUsersListCacheClock(nil) })
+
+		_, err := authService.GetUserByUsername(context.Background(), "admin")
+		Expect(err).ToNot(HaveOccurred())
+		Expect(fakeSecret.ListCallCount()).To(Equal(1))
+
+		_, err = authService.GetUserByUsername(context.Background(), "admin")
+		Expect(err).ToNot(HaveOccurred())
+		Expect(fakeSecret.ListCallCount()).To(Equal(1))
+
+		now = now.Add(6 * time.Second)
+		_, err = authService.GetUserByUsername(context.Background(), "admin")
+		Expect(err).ToNot(HaveOccurred())
+		Expect(fakeSecret.ListCallCount()).To(Equal(2))
+	})
+
+	It("invalidates the cache so the next lookup lists again", func() {
+		fakeSecret.ListReturns(&corev1.SecretList{
+			Items: []corev1.Secret{
+				newUserSecret("admin", "password", "admin", ""),
+			},
+		}, nil)
+
+		_, err := authService.GetUserByUsername(context.Background(), "admin")
+		Expect(err).ToNot(HaveOccurred())
+		Expect(fakeSecret.ListCallCount()).To(Equal(1))
+
+		auth.InvalidateUsersCache()
+
+		_, err = authService.GetUserByUsername(context.Background(), "admin")
+		Expect(err).ToNot(HaveOccurred())
+		Expect(fakeSecret.ListCallCount()).To(Equal(2))
 	})
 })

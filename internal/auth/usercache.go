@@ -34,10 +34,14 @@ type userListCache struct {
 	counts   DefinitionCount
 	loadedAt time.Time
 	ttl      time.Duration
+	now      func() time.Time
 }
 
 func newUserListCache(ttl time.Duration) *userListCache {
-	return &userListCache{ttl: ttl}
+	return &userListCache{
+		ttl: ttl,
+		now: time.Now,
+	}
 }
 
 // findUser looks up username in the list cache.
@@ -48,7 +52,7 @@ func (c *userListCache) findUser(username string) (user User, found, conflict, c
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	if c.loadedAt.IsZero() || time.Since(c.loadedAt) > c.ttl {
+	if c.loadedAt.IsZero() || c.now().Sub(c.loadedAt) > c.ttl {
 		return User{}, false, false, false
 	}
 
@@ -71,7 +75,7 @@ func (c *userListCache) setUsers(users []User, counts DefinitionCount) {
 
 	c.users = users
 	c.counts = counts
-	c.loadedAt = time.Now()
+	c.loadedAt = c.now()
 }
 
 func (c *userListCache) invalidate() {
@@ -85,4 +89,15 @@ func (c *userListCache) invalidate() {
 // InvalidateUsersCache clears the cached user list (for tests).
 func InvalidateUsersCache() {
 	usersListCache.invalidate()
+}
+
+// SetUsersListCacheClock replaces the cache clock (for tests). Pass nil to restore time.Now.
+func SetUsersListCacheClock(now func() time.Time) {
+	usersListCache.mu.Lock()
+	defer usersListCache.mu.Unlock()
+	if now == nil {
+		usersListCache.now = time.Now
+		return
+	}
+	usersListCache.now = now
 }
