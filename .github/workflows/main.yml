@@ -500,6 +500,7 @@ jobs:
 
     env:
       GOCOVERDIR: /tmp
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
     steps:
       - name: Checkout

@@ -60,7 +60,10 @@ var _ = Describe("ApplicationMatch Endpoint", LApplication, func() {
 
 		It("lists all apps for empty prefix", func() {
 			By("querying matches")
-			response, err := env.Curl("GET", fmt.Sprintf("%s%s/namespaces/%s/appsmatches",
+			// The app is created but never deployed, and undeployed apps
+			// only match on request.
+			response, err := env.Curl("GET", fmt.Sprintf(
+				"%s%s/namespaces/%s/appsmatches?includeUndeployed=true",
 				serverURL, v1.Root, namespace),
 				strings.NewReader(""))
 			Expect(err).ToNot(HaveOccurred())
@@ -100,7 +103,8 @@ var _ = Describe("ApplicationMatch Endpoint", LApplication, func() {
 
 		It("lists all apps matching the prefix", func() {
 			By("querying matches")
-			response, err := env.Curl("GET", fmt.Sprintf("%s%s/namespaces/%s/appsmatches/%s",
+			response, err := env.Curl("GET", fmt.Sprintf(
+				"%s%s/namespaces/%s/appsmatches/%s?includeUndeployed=true",
 				serverURL, v1.Root, namespace, appName[:len(appName)-4]),
 				strings.NewReader(""))
 			Expect(err).ToNot(HaveOccurred())

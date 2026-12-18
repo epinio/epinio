@@ -12,8 +12,11 @@
 package configurationbinding
 
 import (
+	"slices"
+
 	"github.com/epinio/epinio/helpers/kubernetes"
 	apiapp "github.com/epinio/epinio/internal/api/v1/application"
+	"github.com/epinio/epinio/internal/api/v1/response"
 	"github.com/epinio/epinio/internal/configurations"
 	apierror "github.com/epinio/epinio/pkg/api/core/v1/errors"
 	"github.com/epinio/epinio/pkg/api/core/v1/models"
@@ -57,6 +60,16 @@ func Delete(c *gin.Context) apierror.APIErrors {
 	)
 	if apiErr != nil {
 		return apiErr
+	}
+
+	// The app is as it was before the unbind. Unbinding a configuration
+	// it never had changes nothing, so it must not redeploy.
+	if !slices.Contains(
+		app.Configuration.Configurations,
+		configurationName,
+	) {
+		response.OK(c)
+		return nil
 	}
 
 	apiapp.RespondRedeploys(c, apiapp.RedeployIfRunning(

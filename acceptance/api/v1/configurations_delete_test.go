@@ -121,7 +121,7 @@ func makeConfigurationDeleteRequest(namespace, requestBody string, configuration
 	defer response.Body.Close()
 	bodyBytes, err := io.ReadAll(response.Body)
 	Expect(err).ToNot(HaveOccurred())
-	Expect(response.StatusCode).To(Equal(http.StatusOK), string(bodyBytes))
+	waitForRedeploys(namespace, bodyBytes, response.StatusCode)
 
 	var responseData models.Response
 	err = json.Unmarshal(bodyBytes, &responseData)

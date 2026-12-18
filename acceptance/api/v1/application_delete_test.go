@@ -20,6 +20,7 @@ import (
 
 	"github.com/epinio/epinio/acceptance/helpers/catalog"
 	v1 "github.com/epinio/epinio/internal/api/v1"
+	"github.com/epinio/epinio/pkg/api/core/v1/models"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -57,12 +58,13 @@ var _ = Describe("AppDelete Endpoint", LApplication, func() {
 		bodyBytes, err := io.ReadAll(response.Body)
 		Expect(err).ToNot(HaveOccurred())
 
-		var resp map[string][]string
+		var resp models.ApplicationDeleteResponse
 		err = json.Unmarshal(bodyBytes, &resp)
 		Expect(err).ToNot(HaveOccurred())
-		Expect(resp).To(HaveLen(1))
-		Expect(resp).To(HaveKey("unboundconfigurations"))
-		Expect(resp["unboundconfigurations"]).To(ContainElement(configuration))
+		Expect(resp.UnboundConfigurations).To(ContainElement(configuration))
+		// A container app was never staged, so it has no staging logs to
+		// remove and the delete has nothing to warn about.
+		Expect(resp.Warnings).To(BeEmpty())
 	})
 
 	It("returns a 404 when the namespace does not exist", func() {

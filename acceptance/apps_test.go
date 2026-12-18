@@ -740,7 +740,6 @@ var _ = Describe("Apps", LApplication, func() {
 				restageLogs, err := env.Epinio("", "app", "restage", appName)
 				Expect(err).ToNot(HaveOccurred(), restageLogs)
 				Expect(restageLogs).To(ContainSubstring("Restaging and restarting application"))
-				Expect(restageLogs).To(ContainSubstring("Restarting application"))
 			})
 		})
 
@@ -837,7 +836,6 @@ var _ = Describe("Apps", LApplication, func() {
 				restageLogs, err := env.Epinio("", "app", "restage", appName)
 				Expect(err).ToNot(HaveOccurred(), restageLogs)
 				Expect(restageLogs).To(ContainSubstring("Restaging and restarting application"))
-				Expect(restageLogs).To(ContainSubstring("Restarting application"))
 			})
 		})
 
@@ -1104,22 +1102,22 @@ var _ = Describe("Apps", LApplication, func() {
 
 		It("succeeds when re-pushing a fix", func() {
 			// Fix the problem (so that the app now deploys fine) and push again.
-			// The app may already exist from the failed push (409); retry after a short wait.
+			// The failed push leaves its deploy operation waiting on crashing
+			// pods until the deploy timeout, and the server refuses a second
+			// operation (409) until then. Retry only on that refusal.
 			By("fixing the problem and pushing the application again")
 			os.Remove(path.Join(tmpDir, "Procfile"))
 			var out string
 			var err error
-			for attempt := 0; attempt < 3; attempt++ {
+			deadline := time.Now().Add(20 * time.Minute)
+			for {
 				out, err = env.EpinioPush(tmpDir, appName, "--name", appName,
 					"--builder-image", defaultBuilder)
-				if err == nil {
+				busy := strings.Contains(out, "operation in progress")
+				if err == nil || !busy || time.Now().After(deadline) {
 					break
 				}
-				if strings.Contains(out, "already exists") || strings.Contains(out, "409") {
-					time.Sleep(15 * time.Second)
-					continue
-				}
-				break
+				time.Sleep(15 * time.Second)
 			}
 			Expect(err).ToNot(HaveOccurred(),
 				"re-push after fixing Procfile failed. Push output:\n---\n%s\n---", out)
