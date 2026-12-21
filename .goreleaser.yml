@@ -82,7 +82,7 @@ dockers:
 
     # Template of the docker build flags.
     build_flag_templates:
-    - "--pull"
+    - "--pull --provenance=false"
     - "--label=org.opencontainers.image.created={{.Date}}"
     - "--label=org.opencontainers.image.title={{.ProjectName}}"
     - "--label=org.opencontainers.image.revision={{.FullCommit}}"
@@ -105,7 +105,7 @@ dockers:
 
     # Template of the docker build flags.
     build_flag_templates:
-    - "--pull"
+    - "--pull --provenance=false"
     - "--label=org.opencontainers.image.created={{.Date}}"
     - "--label=org.opencontainers.image.title={{.ProjectName}}"
     - "--label=org.opencontainers.image.revision={{.FullCommit}}"
@@ -128,7 +128,7 @@ dockers:
 
     # Template of the docker build flags.
     build_flag_templates:
-    - "--pull"
+    - "--pull --provenance=false"
     - "--label=org.opencontainers.image.created={{.Date}}"
     - "--label=org.opencontainers.image.title={{.ProjectName}}"
     - "--label=org.opencontainers.image.revision={{.FullCommit}}"
@@ -161,7 +161,7 @@ dockers:
 
     # Template of the docker build flags.
     build_flag_templates:
-    - "--pull"
+    - "--pull --provenance=false"
     - "--label=org.opencontainers.image.created={{.Date}}"
     - "--label=org.opencontainers.image.title={{.ProjectName}}"
     - "--label=org.opencontainers.image.revision={{.FullCommit}}"
@@ -191,7 +191,7 @@ dockers:
     - "ghcr.io/epinio/epinio-server:{{ .Tag }}-arm64v8"
     dockerfile: images/Dockerfile
     build_flag_templates:
-    - "--pull"
+    - "--pull --provenance=false"
     - "--label=org.opencontainers.image.created={{.Date}}"
     - "--label=org.opencontainers.image.title={{.ProjectName}}"
     - "--label=org.opencontainers.image.revision={{.FullCommit}}"
@@ -213,7 +213,7 @@ dockers:
     - "ghcr.io/epinio/epinio-server:{{ .Tag }}-armv7"
     dockerfile: images/Dockerfile
     build_flag_templates:
-    - "--pull"
+    - "--pull --provenance=false"
     - "--label=org.opencontainers.image.created={{.Date}}"
     - "--label=org.opencontainers.image.title={{.ProjectName}}"
     - "--label=org.opencontainers.image.revision={{.FullCommit}}"
@@ -234,7 +234,7 @@ dockers:
     - "ghcr.io/epinio/epinio-server:{{ .Tag }}-s390x"
     dockerfile: images/Dockerfile
     build_flag_templates:
-    - "--pull"
+    - "--pull --provenance=false"
     - "--label=org.opencontainers.image.created={{.Date}}"
     - "--label=org.opencontainers.image.title={{.ProjectName}}"
     - "--label=org.opencontainers.image.revision={{.FullCommit}}"
