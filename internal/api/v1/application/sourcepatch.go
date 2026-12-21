@@ -302,24 +302,11 @@ func buildAndPatch(
 	}
 
 	var builderImage string
-	var builderError apierror.APIErrors
 	if models.NormalizeBuildMode(buildMode) == models.BuildModeBuildpack {
-		builderImage, builderError = getBuilderImage(req, app)
+		var builderError apierror.APIErrors
+		builderImage, builderError = resolveAllowedBuildpackBuilder(ctx, cluster, req, app)
 		if builderError != nil {
 			return models.StageResponse{}, stageParam{}, builderError
-		}
-		if builderImage == "" {
-			resolvedBuilderImage, resolveError := resolveDefaultBuilderImage(ctx, cluster)
-			if resolveError != nil {
-				return models.StageResponse{}, stageParam{}, apierror.InternalError(
-					resolveError,
-					"failed to resolve the default builder image",
-				)
-			}
-			builderImage = resolvedBuilderImage
-		}
-		if allowErr := ensureAdminDefinedBuilderImage(ctx, cluster, builderImage); allowErr != nil {
-			return models.StageResponse{}, stageParam{}, allowErr
 		}
 	}
 

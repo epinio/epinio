@@ -488,4 +488,209 @@ func TestDetermineStagingScripts(t *testing.T) {
 			t.Fatalf("expected no-fallback error, got %v", err)
 		}
 	})
+
+	t.Run("base pattern wins over jammy overlay for the default builder", func(t *testing.T) {
+		cluster := &kubernetes.Cluster{
+			Kubectl: k8sfake.NewSimpleClientset(
+				stagingScriptsConfigMap(
+					helmchart.EpinioStageScripts,
+					ns,
+					"paketobuildpacks/builder-jammy-full:*",
+				),
+				stagingScriptsConfigMap(
+					"epinio-stage-scripts-jammy",
+					ns,
+					"paketobuildpacks/builder-jammy-*:*",
+				),
+			),
+		}
+
+		cfg, err := DetermineStagingScripts(
+			ctx,
+			cluster,
+			ns,
+			"paketobuildpacks/builder-jammy-full:0.3.495",
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Name != helmchart.EpinioStageScripts {
+			t.Fatalf("expected base scripts %q, got %q",
+				helmchart.EpinioStageScripts, cfg.Name)
+		}
+	})
+}
+
+func appWithBuilder(image, buildMode string) *unstructured.Unstructured {
+	spec := map[string]interface{}{}
+	if image != "" {
+		spec["builderimage"] = image
+	}
+	if buildMode != "" {
+		spec["buildmode"] = buildMode
+	}
+	return &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"spec": spec,
+		},
+	}
+}
+
+func builderImageAPICluster(
+	t *testing.T,
+	namespace string,
+	items []unstructured.Unstructured,
+	kubectl *k8sfake.Clientset,
+) *kubernetes.Cluster {
+	t.Helper()
+
+	prevNS := viper.GetString("namespace")
+	t.Cleanup(func() { viper.Set("namespace", prevNS) })
+	viper.Set("namespace", namespace)
+
+	listPath := "/apis/application.epinio.io/v1/namespaces/" + namespace + "/builderimages"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != listPath {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		payload := map[string]interface{}{
+			"apiVersion": "application.epinio.io/v1",
+			"kind":       "BuilderImageList",
+			"items":      items,
+		}
+		if err := json.NewEncoder(w).Encode(payload); err != nil {
+			t.Errorf("encode builder image list: %v", err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	return &kubernetes.Cluster{
+		Kubectl:    kubectl,
+		RestConfig: &restclient.Config{Host: srv.URL},
+	}
+}
+
+func TestResolveStagingImagesAndScriptsAllowlist(t *testing.T) {
+	ctx := context.Background()
+	ns := "epinio"
+	prevDefault := viper.GetString("default-builder-image")
+	t.Cleanup(func() { viper.Set("default-builder-image", prevDefault) })
+	viper.Set("default-builder-image", "paketo:jammy")
+
+	scripts := k8sfake.NewSimpleClientset(
+		stagingScriptsConfigMap(helmchart.EpinioStageScripts, ns, "paketo*"),
+	)
+
+	t.Run("rejects unregistered request image", func(t *testing.T) {
+		cluster := builderImageAPICluster(t, ns, []unstructured.Unstructured{
+			builderImageCR("standard", "paketo:jammy"),
+		}, scripts)
+
+		_, _, _, _, err := resolveStagingImagesAndScripts(
+			ctx,
+			cluster,
+			models.StageRequest{BuilderImage: "evil.example/builder:latest"},
+			appWithBuilder("", ""),
+		)
+		if err == nil || err.FirstStatus() != http.StatusBadRequest {
+			t.Fatalf("expected 400 from the stage allowlist, got %v", err)
+		}
+		if !strings.Contains(err.Errors()[0].Title, "not registered") {
+			t.Fatalf("expected not-registered message, got %q", err.Errors()[0].Title)
+		}
+		if strings.Contains(err.Errors()[0].Title, "stored builder image") {
+			t.Fatalf("request image must not use the stored-image message, got %q", err.Errors()[0].Title)
+		}
+	})
+
+	t.Run("rejects restage of unregistered stored image", func(t *testing.T) {
+		cluster := builderImageAPICluster(t, ns, []unstructured.Unstructured{
+			builderImageCR("standard", "paketo:jammy"),
+		}, scripts)
+
+		_, _, _, _, err := resolveStagingImagesAndScripts(
+			ctx,
+			cluster,
+			models.StageRequest{},
+			appWithBuilder("evil.example/old-freeform:1", ""),
+		)
+		if err == nil || err.FirstStatus() != http.StatusBadRequest {
+			t.Fatalf("expected 400 for unregistered stored image, got %v", err)
+		}
+		title := err.Errors()[0].Title
+		if !strings.Contains(title, "stored builder image") ||
+			!strings.Contains(title, "not registered") {
+			t.Fatalf("expected stored-image restage error, got %q", title)
+		}
+	})
+
+	t.Run("allows registered stored image on restage", func(t *testing.T) {
+		cluster := builderImageAPICluster(t, ns, []unstructured.Unstructured{
+			builderImageCR("standard", "paketo:jammy"),
+		}, scripts)
+
+		_, _, builderImage, config, err := resolveStagingImagesAndScripts(
+			ctx,
+			cluster,
+			models.StageRequest{},
+			appWithBuilder("paketo:jammy", ""),
+		)
+		if err != nil {
+			t.Fatalf("expected registered stored image to stage, got %v", err)
+		}
+		if builderImage != "paketo:jammy" {
+			t.Fatalf("expected stored image, got %q", builderImage)
+		}
+		if config == nil || config.Name != helmchart.EpinioStageScripts {
+			t.Fatalf("expected staging scripts, got %+v", config)
+		}
+	})
+}
+
+func TestResolveStagingImagesAndScriptsDockerfileSkipsAllowlist(t *testing.T) {
+	ctx := context.Background()
+	ns := "epinio"
+
+	prevNS := viper.GetString("namespace")
+	t.Cleanup(func() { viper.Set("namespace", prevNS) })
+	viper.Set("namespace", ns)
+
+	queried := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queried = true
+		http.Error(w, "builder image lookup is not used for dockerfile builds", http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+
+	scripts := stagingScriptsConfigMap(helmchart.EpinioStageScripts, ns, "paketo*")
+	scripts.Data["dockerfileBuildImage"] = "kaniko:1"
+
+	cluster := &kubernetes.Cluster{
+		Kubectl:    k8sfake.NewSimpleClientset(scripts),
+		RestConfig: &restclient.Config{Host: srv.URL},
+	}
+
+	buildMode, _, builderImage, config, err := resolveStagingImagesAndScripts(
+		ctx,
+		cluster,
+		models.StageRequest{BuildMode: models.BuildModeDockerfile},
+		appWithBuilder("evil.example/old-freeform:1", models.BuildModeDockerfile),
+	)
+	if err != nil {
+		t.Fatalf("dockerfile staging must skip the builder allowlist, got %v", err)
+	}
+	if queried {
+		t.Fatal("dockerfile staging queried BuilderImages")
+	}
+	if buildMode != models.BuildModeDockerfile {
+		t.Fatalf("expected dockerfile mode, got %q", buildMode)
+	}
+	if builderImage != "" {
+		t.Fatalf("dockerfile staging must not resolve a builder image, got %q", builderImage)
+	}
+	if config == nil || config.DockerfileBuildImage != "kaniko:1" {
+		t.Fatalf("expected dockerfile staging config, got %+v", config)
+	}
 }

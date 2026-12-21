@@ -1266,9 +1266,10 @@ func ensureBuilderImageAllowed(
 	}
 
 	allowed, err := builderimage.ImageAllowed(ctx, client, image)
+	operatorDefault := isOperatorDefaultBuilderImage(image)
 	if err != nil {
 		if apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) {
-			if def := viper.GetString("default-builder-image"); def != "" && image == def {
+			if operatorDefault {
 				return nil
 			}
 			return apierror.NewBadRequestError(
@@ -1277,11 +1278,7 @@ func ensureBuilderImageAllowed(
 		}
 		return apierror.InternalError(err, "failed to validate builder image")
 	}
-	if allowed {
-		return nil
-	}
-
-	if def := viper.GetString("default-builder-image"); def != "" && image == def {
+	if allowed || operatorDefault {
 		return nil
 	}
 
@@ -1289,6 +1286,77 @@ func ensureBuilderImageAllowed(
 		"builder image %q is not registered; use an admin-defined BuilderImage or ask an administrator to add it",
 		image,
 	)
+}
+
+func isOperatorDefaultBuilderImage(image string) bool {
+	def := viper.GetString("default-builder-image")
+	return def != "" && image == def
+}
+
+// resolveAllowedBuildpackBuilder returns the builder image for a buildpack
+// stage or source patch and rejects images that are not registered.
+// An empty request image reuses spec.builderimage from the app. That stored
+// image is not replaced with the default when the allowlist rejects it.
+func resolveAllowedBuildpackBuilder(
+	ctx context.Context,
+	cluster *kubernetes.Cluster,
+	req models.StageRequest,
+	app *unstructured.Unstructured,
+) (string, apierror.APIErrors) {
+	builderImage, builderErr := getBuilderImage(req, app)
+	if builderErr != nil {
+		return "", builderErr
+	}
+
+	reusedFromApp := req.BuilderImage == "" && builderImage != ""
+	if builderImage == "" {
+		resolved, err := resolveDefaultBuilderImage(ctx, cluster)
+		if err != nil {
+			return "", apierror.InternalError(err, "failed to resolve the default builder image")
+		}
+		builderImage = resolved
+		if builderImage == "" {
+			return "", apierror.NewBadRequestError("no builder image specified and no default configured")
+		}
+	}
+
+	if allowErr := ensureAdminDefinedBuilderImage(ctx, cluster, builderImage); allowErr != nil {
+		return "", storedBuilderImageError(builderImage, reusedFromApp, allowErr)
+	}
+	return builderImage, nil
+}
+
+// storedBuilderImageError keeps the allowlist rejection, and makes a restage
+// of an unregistered stored image say that the app must be staged again with
+// a registered builder. The stored image is still rejected.
+func storedBuilderImageError(
+	image string,
+	reusedFromApp bool,
+	allowErr apierror.APIErrors,
+) apierror.APIErrors {
+	if !reusedFromApp || allowErr.FirstStatus() != nethttp.StatusBadRequest {
+		return allowErr
+	}
+
+	errs := allowErr.Errors()
+	if len(errs) == 0 {
+		return allowErr
+	}
+
+	switch {
+	case strings.Contains(errs[0].Title, "not permitted"):
+		return apierror.NewBadRequestErrorf(
+			"stored builder image %q is not permitted; stage again with a registered BuilderImage or ask an administrator to add it",
+			image,
+		)
+	case strings.Contains(errs[0].Title, "not registered"):
+		return apierror.NewBadRequestErrorf(
+			"stored builder image %q is not registered; stage again with a registered BuilderImage or ask an administrator to add it",
+			image,
+		)
+	default:
+		return allowErr
+	}
 }
 
 // resolveBlobUID returns the blob to stage, in three cases.
@@ -1705,11 +1773,6 @@ func DetermineStagingScripts(ctx context.Context,
 			"name", config.Name, "match", pattern)
 		matchable = append(matchable, config)
 	}
-	if fallback != nil {
-		logger.Infow("locate staging scripts - base fallback",
-			"name", fallback.Name)
-	}
-
 	// match by pattern
 	for _, config := range matchable {
 		pattern := config.Builder
@@ -1862,22 +1925,9 @@ func resolveStagingImagesAndScripts(
 	var builderImage string
 	if buildMode == models.BuildModeBuildpack {
 		var builderErr apierror.APIErrors
-		builderImage, builderErr = getBuilderImage(req, app)
+		builderImage, builderErr = resolveAllowedBuildpackBuilder(ctx, cluster, req, app)
 		if builderErr != nil {
 			return "", "", "", nil, builderErr
-		}
-		if builderImage == "" {
-			var err error
-			builderImage, err = resolveDefaultBuilderImage(ctx, cluster)
-			if err != nil {
-				return "", "", "", nil, apierror.InternalError(err, "failed to resolve the default builder image")
-			}
-			if builderImage == "" {
-				return "", "", "", nil, apierror.NewBadRequestError("no builder image specified and no default configured")
-			}
-		}
-		if allowErr := ensureAdminDefinedBuilderImage(ctx, cluster, builderImage); allowErr != nil {
-			return "", "", "", nil, allowErr
 		}
 	}
 
