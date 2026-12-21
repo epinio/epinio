@@ -57,8 +57,8 @@ var _ = Describe("AppUpdate Endpoint", LApplication, func() {
 			Expect(appObj.Workload.Status).To(Equal("1/1"))
 
 			request := map[string]interface{}{"instances": 3}
-			_, statusCode := appUpdate(namespace, app, toJSON(request))
-			Expect(statusCode).To(Equal(http.StatusOK))
+			bodyBytes, statusCode := appUpdate(namespace, app, toJSON(request))
+			waitForAppOperation(namespace, app, bodyBytes, statusCode)
 
 			Eventually(func() string {
 				return appShow(namespace, app).Workload.Status
@@ -234,12 +234,9 @@ var _ = Describe("AppUpdate Endpoint", LApplication, func() {
 			})
 			Expect(err).ToNot(HaveOccurred())
 
-			response, err := env.Curl("PATCH",
-				fmt.Sprintf("%s%s/namespaces/%s/applications/%s",
-					serverURL, v1.Root, namespace, app),
+			bodyBytes, statusCode := appUpdate(namespace, app,
 				strings.NewReader(string(data)))
-			Expect(err).ToNot(HaveOccurred())
-			Expect(response.StatusCode).To(Equal(http.StatusOK))
+			waitForAppOperation(namespace, app, bodyBytes, statusCode)
 
 			checkRoutesOnApp(app, namespace, newRoutes...)
 			checkIngresses(app, namespace, newRoutes...)
@@ -269,12 +266,9 @@ var _ = Describe("AppUpdate Endpoint", LApplication, func() {
 			})
 			Expect(err).ToNot(HaveOccurred())
 
-			response, err := env.Curl("PATCH",
-				fmt.Sprintf("%s%s/namespaces/%s/applications/%s",
-					serverURL, v1.Root, namespace, app),
+			bodyBytes, statusCode := appUpdate(namespace, app,
 				strings.NewReader(string(data)))
-			Expect(err).ToNot(HaveOccurred())
-			Expect(response.StatusCode).To(Equal(http.StatusOK))
+			waitForAppOperation(namespace, app, bodyBytes, statusCode)
 
 			checkRoutesOnApp(app, namespace, newRoutes...)
 			checkIngresses(app, namespace, newRoutes...)
@@ -335,13 +329,9 @@ var _ = Describe("AppUpdate Endpoint", LApplication, func() {
 				Configurations: newConfigurationBinding,
 			})
 			Expect(err).ToNot(HaveOccurred())
-			response, err := env.Curl("PATCH",
-				fmt.Sprintf("%s%s/namespaces/%s/applications/%s",
-					serverURL, v1.Root, namespace, app),
+			bodyBytes, statusCode := appUpdate(namespace, app,
 				strings.NewReader(string(data)))
-
-			Expect(err).ToNot(HaveOccurred())
-			Expect(response.StatusCode).To(Equal(http.StatusOK))
+			waitForAppOperation(namespace, app, bodyBytes, statusCode)
 			configurationBindings = readConfigurationBindings(namespace, app)
 			Expect(configurationBindings).To(Equal([]string{configuration}))
 		})
@@ -359,12 +349,9 @@ var _ = Describe("AppUpdate Endpoint", LApplication, func() {
 				Configurations: newConfigurationBinding,
 			})
 			Expect(err).ToNot(HaveOccurred())
-			response, err := env.Curl("PATCH",
-				fmt.Sprintf("%s%s/namespaces/%s/applications/%s",
-					serverURL, v1.Root, namespace, app),
+			bodyBytes, statusCode := appUpdate(namespace, app,
 				strings.NewReader(string(data)))
-			Expect(err).ToNot(HaveOccurred())
-			Expect(response.StatusCode).To(Equal(http.StatusOK))
+			waitForAppOperation(namespace, app, bodyBytes, statusCode)
 
 			configurationBindings = readConfigurationBindings(namespace, app)
 			Expect(configurationBindings).To(Equal([]string{configuration2}))
@@ -379,12 +366,9 @@ var _ = Describe("AppUpdate Endpoint", LApplication, func() {
 				Configurations: newConfigurationBinding,
 			})
 			Expect(err).ToNot(HaveOccurred())
-			response, err = env.Curl("PATCH",
-				fmt.Sprintf("%s%s/namespaces/%s/applications/%s",
-					serverURL, v1.Root, namespace, app),
+			bodyBytes, statusCode = appUpdate(namespace, app,
 				strings.NewReader(string(data)))
-			Expect(err).ToNot(HaveOccurred())
-			Expect(response.StatusCode).To(Equal(http.StatusOK))
+			waitForAppOperation(namespace, app, bodyBytes, statusCode)
 
 			configurationBindings = readConfigurationBindings(namespace, app)
 			Expect(configurationBindings).To(Equal([]string{}))
@@ -495,7 +479,7 @@ var _ = Describe("AppUpdate Endpoint", LApplication, func() {
 				"restart":   true,
 			}
 			bodyBytes, statusCode := appUpdate(namespace, app, toJSON(request))
-			Expect(statusCode).To(Equal(http.StatusOK), "appUpdate response: status=%d body=%s", statusCode, string(bodyBytes))
+			waitForAppOperation(namespace, app, bodyBytes, statusCode)
 
 			// Wait for rollout to complete (2/2) first so getPodNames is stable
 			Eventually(func() string {
@@ -528,7 +512,7 @@ var _ = Describe("AppUpdate Endpoint", LApplication, func() {
 				"instances": 2,
 			}
 			bodyBytes, statusCode := appUpdate(namespace, app, toJSON(request))
-			Expect(statusCode).To(Equal(http.StatusOK), "appUpdate response: status=%d body=%s", statusCode, string(bodyBytes))
+			waitForAppOperation(namespace, app, bodyBytes, statusCode)
 
 			// Wait for rollout to complete (2/2) first so getPodNames is stable
 			Eventually(func() string {

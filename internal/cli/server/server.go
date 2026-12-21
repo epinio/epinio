@@ -106,6 +106,9 @@ func NewHandler() (*gin.Engine, error) {
 	router.Use(
 		otelgin.Middleware(tracing.ServiceName, otelgin.WithFilter(tracedPath)),
 		middleware.GinLogger(),
+		// Outside Recovery, so a request that panics is still counted
+		// with the 500 that Recovery writes.
+		middleware.Prometheus(),
 		middleware.Recovery,
 		middleware.InitContext(),
 	)

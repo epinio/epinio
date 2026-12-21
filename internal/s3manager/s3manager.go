@@ -27,6 +27,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 	"github.com/epinio/epinio/helpers/kubernetes"
 	"github.com/epinio/epinio/internal/helmchart"
 	"github.com/google/uuid"
@@ -420,8 +421,19 @@ func (m *Manager) PutObject(ctx context.Context, key string, body []byte, conten
 }
 
 // IsNotFound reports whether err means the requested object does not exist.
+// A missing bucket counts: PutObject creates it on first write, so until then
+// no object exists. GetObject reports it as a generic API error, not a typed
+// one, hence the error code check.
 func IsNotFound(err error) bool {
 	var noSuchKey *types.NoSuchKey
 	var notFound *types.NotFound
-	return errors.As(err, &noSuchKey) || errors.As(err, &notFound)
+	var noSuchBucket *types.NoSuchBucket
+	if errors.As(err, &noSuchKey) ||
+		errors.As(err, &notFound) ||
+		errors.As(err, &noSuchBucket) {
+		return true
+	}
+
+	var apiErr smithy.APIError
+	return errors.As(err, &apiErr) && apiErr.ErrorCode() == "NoSuchBucket"
 }

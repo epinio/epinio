@@ -14,6 +14,7 @@ package application
 import (
 	"context"
 	"fmt"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -279,7 +280,10 @@ func runDeploy(
 		}
 	}
 
+	// Deploy duration starts at the transition to deploying and is
+	// stamped as status.lastdeploy only when the deploy succeeds.
 	rep.Phase(models.OperationDeploying)
+	deployStarted := time.Now().UTC()
 
 	result, err := deployImage(
 		ctx,
@@ -294,7 +298,35 @@ func runDeploy(
 	}
 	rep.Deployed(result.Routes, result.Warnings)
 
+	stampLastDeploy(ctx, cluster, req.App, stageID, deployStarted)
+
 	return nil
+}
+
+func stampLastDeploy(
+	ctx context.Context,
+	cluster *kubernetes.Cluster,
+	app models.AppRef,
+	stageID string,
+	started time.Time,
+) {
+	stamp := application.NewLifecycleTiming(
+		started,
+		time.Now().UTC(),
+		stageID,
+		models.AppLifecycleSucceeded,
+	)
+	if err := application.SetLastDeploy(ctx, cluster, app, stamp); err != nil {
+		requestctx.Logger(ctx).Errorw(
+			"stamping lastdeploy on app status",
+			"error",
+			err,
+			"namespace",
+			app.Namespace,
+			"app",
+			app.Name,
+		)
+	}
 }
 
 // deployImage points the app at imageURL and deploys it with the app
