@@ -45,6 +45,7 @@ import (
 	"github.com/epinio/epinio/internal/cli/server/requestctx"
 	"github.com/epinio/epinio/internal/duration"
 	"github.com/epinio/epinio/internal/helmchart"
+	"github.com/epinio/epinio/internal/metrics"
 	"github.com/epinio/epinio/internal/names"
 	"github.com/epinio/epinio/internal/registry"
 	"github.com/epinio/epinio/internal/s3manager"
@@ -662,10 +663,17 @@ func awaitBuild(
 	jobs []batchv1.Job,
 ) (bool, error) {
 	success, err := waitForStagingCompletion(ctx, cluster, jobs)
-	if err != nil || !success {
-		return success, err
+	if err != nil {
+		// A wait error (timeout, canceled operation) is not a build
+		// outcome, so it is neither counted nor stamped.
+		return false, err
+	}
+	if !success {
+		metrics.RecordStaging(metrics.StatusFailure)
+		return false, nil
 	}
 
+	metrics.RecordStaging(metrics.StatusSuccess)
 	stampLastBuild(ctx, cluster, app, stageID, jobs)
 	return true, nil
 }

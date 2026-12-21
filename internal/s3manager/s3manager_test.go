@@ -13,7 +13,10 @@ package s3manager_test
 
 import (
 	"errors"
+	"fmt"
 
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 	"github.com/epinio/epinio/internal/s3manager"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -204,5 +207,28 @@ var _ = Describe("IsQuotaExceededError", func() {
 			err := errors.New("request timeout")
 			Expect(s3manager.IsQuotaExceededError(err)).To(BeFalse())
 		})
+	})
+})
+
+var _ = Describe("IsNotFound", func() {
+	It("matches a missing key", func() {
+		err := fmt.Errorf("reading: %w", &types.NoSuchKey{})
+		Expect(s3manager.IsNotFound(err)).To(BeTrue())
+	})
+
+	It("matches a missing bucket reported as a generic API error", func() {
+		err := fmt.Errorf("reading: %w", &smithy.GenericAPIError{
+			Code: "NoSuchBucket",
+		})
+		Expect(s3manager.IsNotFound(err)).To(BeTrue())
+	})
+
+	It("does not match other API errors", func() {
+		err := &smithy.GenericAPIError{Code: "AccessDenied"}
+		Expect(s3manager.IsNotFound(err)).To(BeFalse())
+	})
+
+	It("does not match plain errors", func() {
+		Expect(s3manager.IsNotFound(errors.New("boom"))).To(BeFalse())
 	})
 })

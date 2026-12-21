@@ -447,12 +447,14 @@ func DeleteStagingLogs(ctx context.Context, cluster *kubernetes.Cluster, namespa
 	}
 
 	if stageID != "" {
-		if err := s3m.DeleteObject(ctx, stagingLogObjectKey(namespace, stageID)); err != nil {
+		err := s3m.DeleteObject(ctx, stagingLogObjectKey(namespace, stageID))
+		if err != nil && !s3manager.IsNotFound(err) {
 			return errors.Wrap(err, "removing the staging logs")
 		}
 	}
 
-	if err := s3m.DeleteObject(ctx, stagingLogPointerKey(namespace, appName)); err != nil {
+	err = s3m.DeleteObject(ctx, stagingLogPointerKey(namespace, appName))
+	if err != nil && !s3manager.IsNotFound(err) {
 		return errors.Wrap(err, "removing the staging logs pointer")
 	}
 

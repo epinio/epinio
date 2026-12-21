@@ -30,7 +30,26 @@ func loadOrCreateSecret(ctx context.Context, cluster *kubernetes.Cluster, appRef
 	if err != nil {
 		// If error is `Not Found`. Create the secret.
 		if apierrors.IsNotFound(err) {
-			return createSecret(ctx, cluster, appRef, secretName, areaLabel)
+			secret, err = createSecret(
+				ctx,
+				cluster,
+				appRef,
+				secretName,
+				areaLabel,
+			)
+			// A concurrent lookup of the same app (an operation and a
+			// client polling its state) can create it first. Use theirs.
+			if apierrors.IsAlreadyExists(err) {
+				secret, err = cluster.GetSecret(
+					ctx,
+					appRef.Namespace,
+					secretName,
+				)
+			}
+			if err != nil {
+				return nil, err
+			}
+			return secret, nil
 		}
 		return nil, errors.Wrapf(err, "error getting secret %s", secretName)
 	}

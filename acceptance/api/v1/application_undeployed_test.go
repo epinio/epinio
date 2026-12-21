@@ -212,19 +212,22 @@ var _ = Describe("Apps Undeployed Endpoints", LApplication, func() {
 			Path: testenv.TestAssetPath("sample-app.tar"),
 		}
 
+		// No app cleanup: DeferCleanup would run after the AfterEach has
+		// deleted the namespace, and that delete removes the app anyway.
 		BeforeEach(func() {
 			name = catalog.NewAppName()
 			createApp(name)
-			DeferCleanup(func() { env.DeleteApp(name) })
 		})
 
 		It("keeps a redeploying app off the undeployed list", func() {
 			request := models.DeployRequest{
-				App:    models.NewAppRef(name, namespace),
-				Origin: pathOrigin,
+				App:     models.NewAppRef(name, namespace),
+				Origin:  pathOrigin,
+				BlobUID: uploadApplication(name, namespace).BlobUID,
 			}
 			deployApplication(namespace, name, request)
 
+			request.BlobUID = uploadApplication(name, namespace).BlobUID
 			op := startedOperation(appDeploy(namespace, name, toJSON(request)))
 			undeployed := v1.Routes.Path("AppsUndeployed", namespace)
 

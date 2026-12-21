@@ -21,6 +21,7 @@ import (
 	"github.com/epinio/epinio/acceptance/helpers/catalog"
 	api "github.com/epinio/epinio/internal/api/v1"
 	"github.com/epinio/epinio/pkg/api/core/v1/errors"
+	"github.com/epinio/epinio/pkg/api/core/v1/models"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -333,8 +334,9 @@ var _ = Describe("Configurations API Application Endpoints, Mutations", LConfigu
 				defer response.Body.Close()
 				bodyBytes, err := io.ReadAll(response.Body)
 				Expect(err).ToNot(HaveOccurred())
-				Expect(response.StatusCode).To(Equal(http.StatusOK), string(bodyBytes))
-				Expect(string(bodyBytes)).To(Equal("{\"boundapps\":[\"" + app + "\"]}"))
+				waitForRedeploys(namespace, bodyBytes, response.StatusCode)
+				resp := fromJSON[models.ConfigurationDeleteResponse](bodyBytes)
+				Expect(resp.BoundApps).To(Equal([]string{app}))
 			})
 		})
 
@@ -527,8 +529,9 @@ var _ = Describe("Configurations API Application Endpoints, Mutations", LConfigu
 				defer response.Body.Close()
 				bodyBytes, err := io.ReadAll(response.Body)
 				Expect(err).ToNot(HaveOccurred())
-				Expect(response.StatusCode).To(Equal(http.StatusOK), string(bodyBytes))
-				Expect(string(bodyBytes)).To(Equal(`{"wasbound":null}`))
+				waitForRedeploys(namespace, bodyBytes, response.StatusCode)
+				resp := fromJSON[models.BindResponse](bodyBytes)
+				Expect(resp.WasBound).To(BeEmpty())
 			})
 		})
 	})
@@ -641,8 +644,11 @@ var _ = Describe("Configurations API Application Endpoints, Mutations", LConfigu
 						defer response.Body.Close()
 						bodyBytes, err := io.ReadAll(response.Body)
 						Expect(err).ToNot(HaveOccurred())
-						Expect(response.StatusCode).To(Equal(http.StatusOK), string(bodyBytes))
-						Expect(string(bodyBytes)).To(Equal(jsOK))
+						waitForRedeploys(
+							namespace,
+							bodyBytes,
+							response.StatusCode,
+						)
 					})
 				})
 

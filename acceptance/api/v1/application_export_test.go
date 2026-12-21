@@ -19,6 +19,7 @@ import (
 
 	"github.com/epinio/epinio/acceptance/helpers/catalog"
 	v1 "github.com/epinio/epinio/internal/api/v1"
+	"gopkg.in/yaml.v3"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -62,23 +63,34 @@ var _ = Describe("AppPart Endpoint", LApplication, func() {
 		Expect(err).ToNot(HaveOccurred())
 		Expect(response.StatusCode).To(Equal(http.StatusOK), string(bodyBytes))
 
-		Expect(string(bodyBytes)).To(Equal(fmt.Sprintf(`epinio:
-  appName: %s
-  configpaths: []
-  configurations: []
-  env: []
-  imageURL: epinio/sample-app
-  ingress: null
-  replicaCount: 1
-  routes:
-  - domain: %s
-    id: %s
-    path: /
-  stageID: ""
-  start: null
-  tlsIssuer: epinio-ca
-  username: admin
-`, app, domain, domain)))
+		// Compare the fields that matter, not the exact rendering: the
+		// chart drops and adds empty keys between versions.
+		var values struct {
+			Epinio struct {
+				AppName      string `yaml:"appName"`
+				ImageURL     string `yaml:"imageURL"`
+				ReplicaCount int    `yaml:"replicaCount"`
+				Routes       []struct {
+					Domain string `yaml:"domain"`
+					ID     string `yaml:"id"`
+					Path   string `yaml:"path"`
+				} `yaml:"routes"`
+				TLSIssuer string `yaml:"tlsIssuer"`
+				Username  string `yaml:"username"`
+			} `yaml:"epinio"`
+		}
+		Expect(yaml.Unmarshal(bodyBytes, &values)).To(Succeed())
+
+		epinio := values.Epinio
+		Expect(epinio.AppName).To(Equal(app))
+		Expect(epinio.ImageURL).To(Equal(containerImageURL))
+		Expect(epinio.ReplicaCount).To(Equal(1))
+		Expect(epinio.Routes).To(HaveLen(1))
+		Expect(epinio.Routes[0].Domain).To(Equal(domain))
+		Expect(epinio.Routes[0].ID).To(Equal(domain))
+		Expect(epinio.Routes[0].Path).To(Equal("/"))
+		Expect(epinio.TLSIssuer).To(Equal("epinio-ca"))
+		Expect(epinio.Username).To(Equal("admin"))
 	})
 
 	It("retrieves the named application part, manifest", func() {

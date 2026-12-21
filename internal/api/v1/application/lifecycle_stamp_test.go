@@ -23,7 +23,9 @@ import (
 
 	"github.com/epinio/epinio/helpers/kubernetes"
 	"github.com/epinio/epinio/internal/helmchart"
+	"github.com/epinio/epinio/internal/metrics"
 	"github.com/epinio/epinio/pkg/api/core/v1/models"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/spf13/viper"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -96,6 +98,10 @@ func TestBuildStampsLastBuildOnSuccess(t *testing.T) {
 
 	cluster, patches := statusPatchCluster(t, job)
 	app := models.NewAppRef("myapp", "workspace")
+	succeeded := metrics.StagingCompletedTotal.WithLabelValues(
+		metrics.StatusSuccess,
+	)
+	before := testutil.ToFloat64(succeeded)
 
 	success, err := awaitBuild(
 		context.Background(),
@@ -111,6 +117,9 @@ func TestBuildStampsLastBuildOnSuccess(t *testing.T) {
 		t.Fatal("expected build to succeed")
 	}
 
+	if got := testutil.ToFloat64(succeeded); got != before+1 {
+		t.Fatalf("expected 1 counted success, got %v", got-before)
+	}
 	if len(*patches) != 1 {
 		t.Fatalf("expected 1 status patch, got %d", len(*patches))
 	}
@@ -154,6 +163,10 @@ func TestBuildDoesNotStampOnFailure(t *testing.T) {
 
 	cluster, patches := statusPatchCluster(t, job)
 	app := models.NewAppRef("myapp", "workspace")
+	failed := metrics.StagingCompletedTotal.WithLabelValues(
+		metrics.StatusFailure,
+	)
+	before := testutil.ToFloat64(failed)
 
 	success, err := awaitBuild(
 		context.Background(),
@@ -170,6 +183,9 @@ func TestBuildDoesNotStampOnFailure(t *testing.T) {
 	}
 	if len(*patches) != 0 {
 		t.Fatalf("expected no status patch on failed build, got %d", len(*patches))
+	}
+	if got := testutil.ToFloat64(failed); got != before+1 {
+		t.Fatalf("expected 1 counted failure, got %v", got-before)
 	}
 }
 
