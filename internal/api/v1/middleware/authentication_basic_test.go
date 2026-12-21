@@ -123,37 +123,65 @@ var _ = Describe("basicAuthentication", func() {
 		Expect(failures.Failures("alice")).To(Equal(0))
 	})
 
-	It("rejects a throttled username without comparing when backoff slots are full", func() {
-		failures.SetBackoffSlotCapacity(1)
-		for i := 0; i < 4; i++ {
-			failures.Failure("alice")
-		}
+	Context("when every backoff slot is busy", func() {
+		var (
+			release chan struct{}
+			blocked chan struct{}
+		)
 
-		started := make(chan struct{})
-		release := make(chan struct{})
-		failures.SetSleep(func(time.Duration) {
-			close(started)
-			<-release
+		// Hold the only backoff slot with a sleep that blocks until release.
+		BeforeEach(func() {
+			failures.SetBackoffSlotCapacity(1)
+			for i := 0; i < 4; i++ {
+				failures.Failure("alice")
+			}
+
+			started := make(chan struct{})
+			release = make(chan struct{})
+			failures.SetSleep(func(time.Duration) {
+				close(started)
+				<-release
+			})
+
+			blocked = make(chan struct{})
+			go func() {
+				defer close(blocked)
+				_ = failures.ApplyBackoff("alice")
+			}()
+			Eventually(started).Should(BeClosed())
+
+			DeferCleanup(func() {
+				close(release)
+				Eventually(blocked).Should(BeClosed())
+			})
 		})
 
-		blocked := make(chan struct{})
-		go func() {
-			defer close(blocked)
-			_ = failures.ApplyBackoff("alice")
-		}()
-		Eventually(started).Should(BeClosed())
+		It("accepts a correct password without the delay", func() {
+			beforeCompares := compares
+			user, apiErr := middleware.BasicAuthenticationForTest(
+				newBasicAuthContext("alice", "good"),
+				finder,
+				failures,
+			)
+			Expect(apiErr).To(BeNil())
+			Expect(user.Username).To(Equal("alice"))
+			Expect(compares).To(Equal(beforeCompares + 1))
+			Expect(failures.Failures("alice")).To(Equal(0))
+		})
 
-		beforeCompares := compares
-		beforeCalls := finder.calls
-		user, apiErr := middleware.BasicAuthenticationForTest(newBasicAuthContext("alice", "good"), finder, failures)
-		Expect(apiErr).ToNot(BeNil())
-		Expect(apiErr.FirstStatus()).To(Equal(http.StatusUnauthorized))
-		Expect(user).To(Equal(auth.User{}))
-		Expect(compares).To(Equal(beforeCompares))
-		Expect(finder.calls).To(Equal(beforeCalls))
-
-		close(release)
-		Eventually(blocked).Should(BeClosed())
+		It("still rejects a wrong password and counts the failure", func() {
+			beforeCompares := compares
+			user, apiErr := middleware.BasicAuthenticationForTest(
+				newBasicAuthContext("alice", "bad"),
+				finder,
+				failures,
+			)
+			Expect(apiErr).ToNot(BeNil())
+			Expect(apiErr.FirstStatus()).To(Equal(http.StatusUnauthorized))
+			Expect(user).To(Equal(auth.User{}))
+			Expect(compares).To(Equal(beforeCompares + 1))
+			Expect(failures.Failures("alice")).To(Equal(5))
+		})
 	})
 
 	It("returns 401 for infra lookup failures without feeding the throttle", func() {

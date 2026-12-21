@@ -23,9 +23,9 @@ import (
 // server.autoscaling.maxReplicas).
 //
 // authFailMaxBackoffers caps concurrent time.Sleep calls during backoff. Above
-// that cap ApplyBackoff returns false without sleeping so callers can fail
-// closed for throttled usernames without doing password work, while protecting
-// the process from unbounded sleeping goroutines.
+// that cap ApplyBackoff returns false without sleeping, which protects the
+// process from unbounded sleeping goroutines. Callers then skip the delay
+// rather than reject, so correct credentials are never locked out.
 const (
 	AuthFailThreshold = 3
 	AuthBackoffBase   = 500 * time.Millisecond
@@ -38,8 +38,8 @@ const (
 
 // BasicAuthFailures tracks consecutive basic-auth failures per username.
 // Successful authentication clears the entry. While a username is throttled,
-// correct credentials are still accepted after the backoff delay when a slot
-// is available (backoff runs before password verification).
+// correct credentials are still accepted after the backoff delay, or without
+// it when every slot is busy (backoff runs before password verification).
 var BasicAuthFailures = NewAuthThrottle(AuthFailThreshold, AuthBackoffBase, AuthBackoffMax)
 
 // AuthThrottle applies exponential backoff after repeated auth failures for a username.
@@ -153,8 +153,8 @@ func (t *AuthThrottle) IsThrottled(username string) bool {
 
 // ApplyBackoff sleeps when username has exceeded the failure threshold.
 // It returns true when no delay was needed or the delay completed. It returns
-// false when a delay was required but all backoff slots were busy; callers can
-// then reject throttled usernames without doing password work.
+// false when a delay was required but all backoff slots were busy, in which
+// case it did not sleep.
 func (t *AuthThrottle) ApplyBackoff(username string) bool {
 	delay := t.backoffDuration(username)
 	if delay <= 0 {

@@ -112,9 +112,8 @@ func BasicAuthenticationForTest(ctx *gin.Context, authService userFinder, failur
 // basicAuthentication performs the Basic Authentication.
 //
 // Backoff runs before password verification for already-throttled usernames.
-// When every backoff slot is busy, throttled usernames are rejected without a
-// password check. When a slot is available, correct credentials still succeed
-// after the delay.
+// When every backoff slot is busy the delay is skipped, not the request, so
+// correct credentials always succeed.
 func basicAuthentication(ctx *gin.Context, authService userFinder, failures *auth.AuthThrottle) (auth.User, apierrors.APIErrors) {
 	logger := requestctx.Logger(ctx.Request.Context()).With("component", "basicAuthentication")
 	logger.Debugw("starting Basic Authentication")
@@ -125,12 +124,11 @@ func basicAuthentication(ctx *gin.Context, authService userFinder, failures *aut
 		return auth.User{}, apierrors.NewInternalError("Couldn't extract user or password from the auth header")
 	}
 
-	throttled := failures.IsThrottled(username)
-	if throttled {
-		if !failures.ApplyBackoff(username) {
-			// All backoff slots are full: fail closed without password work.
-			return auth.User{}, basicAuthUnauthorized()
-		}
+	// Rejecting here when every slot is busy would let an attacker lock the
+	// real user out, so a saturated backoff skips the delay instead.
+	if !failures.ApplyBackoff(username) {
+		logger.Infow("auth backoff saturated, skipping delay",
+			"username", username)
 	}
 
 	user, err := authService.GetUserByUsername(ctx, username)
@@ -154,8 +152,6 @@ func basicAuthentication(ctx *gin.Context, authService userFinder, failures *aut
 		return auth.User{}, basicAuthUnauthorized()
 	}
 
-	// Correct credentials succeed here only when a backoff slot was available
-	// above (or the username was not throttled). Saturation rejects earlier.
 	failures.Success(username)
 
 	// if user has roles return
