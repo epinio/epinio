@@ -11,6 +11,10 @@ import (
 
 // Create handles POST /builderimages
 func Create(c *gin.Context) apierror.APIErrors {
+	if err := requireAdmin(c); err != nil {
+		return err
+	}
+
 	ctx := c.Request.Context()
 
 	cluster, clusterError := kubernetes.GetCluster(ctx)
