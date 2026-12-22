@@ -49,11 +49,6 @@ func RoleAuthorization(c *gin.Context) {
 // Only admins may access any namespace; all other users are restricted to namespaces
 // listed in their Secret's "namespaces" field.
 func NamespaceAuthorization(c *gin.Context) {
-	user := requestctx.User(c.Request.Context())
-	authorization(c, "namespace", user.Namespaces)
-}
-
-func authorization(c *gin.Context, label string, allowed []string) {
 	ctx := c.Request.Context()
 	logger := requestctx.Logger(ctx).With("component", "AuthorizationMiddleware")
 	user := requestctx.User(ctx)
@@ -74,7 +69,6 @@ func authorization(c *gin.Context, label string, allowed []string) {
 		return
 	}
 
-	// not an admin, check if path is restricted
 	if restrictedPath(ctx, path) {
 		err := apierrors.NewAPIError("user unauthorized, path restricted", http.StatusForbidden)
 		response.Error(c, err)
@@ -82,42 +76,65 @@ func authorization(c *gin.Context, label string, allowed []string) {
 		return
 	}
 
-	// extract the resources
-	resourceName := c.Param(label)
-	var resourceNames []string
-	resourceNames, found := c.GetQueryArray(label + "s[]")
-	if !found {
-		resourceNames = append(resourceNames, resourceName)
-	}
-
-	for _, rsrc := range resourceNames {
-		authorized := authorizeUser(ctx, label, rsrc, allowed)
-
-		roleIDs := strings.Join(user.Roles.IDs(), ",")
-		logger.Infow("authorization result",
-			"user", user.Username,
-			"roles", roleIDs,
-			"authorized", authorized,
-			"resource_type", label,
-			"resource", rsrc,
-		)
-
-		if !authorized {
-			err := apierrors.NewAPIError(fmt.Sprintf("user unauthorized for %s %s", label, rsrc), http.StatusForbidden)
-			response.Error(c, err)
-			c.Abort()
+	// Path-param handlers act on :namespace — always authorize it when present.
+	// Never let namespaces[] replace that check.
+	if pathNS := c.Param("namespace"); pathNS != "" {
+		if !authorizeNamespace(c, pathNS) {
 			return
 		}
 	}
+
+	query, queryFound := c.GetQueryArray("namespaces[]")
+	if queryFound {
+		for _, ns := range query {
+			if ns == "" {
+				response.Error(c, apierrors.NewBadRequestError("namespace name may not be empty"))
+				c.Abort()
+				return
+			}
+			if !authorizeNamespace(c, ns) {
+				return
+			}
+		}
+	}
+
+	// DELETE /namespaces with no target list must not fall through as "empty OK".
+	if !queryFound && c.Param("namespace") == "" &&
+		method == http.MethodDelete && isNamespacesCollectionRequest(c) {
+		response.Error(c, apierrors.NewBadRequestError("namespace name required"))
+		c.Abort()
+		return
+	}
+}
+
+func authorizeNamespace(c *gin.Context, name string) bool {
+	ctx := c.Request.Context()
+	user := requestctx.User(ctx)
+	authorized := authorizeUser(ctx, "namespace", name, user.Namespaces)
+
+	roleIDs := strings.Join(user.Roles.IDs(), ",")
+	requestctx.Logger(ctx).With("component", "AuthorizationMiddleware").Infow("authorization result",
+		"user", user.Username,
+		"roles", roleIDs,
+		"authorized", authorized,
+		"resource_type", "namespace",
+		"resource", name,
+	)
+
+	if !authorized {
+		err := apierrors.NewAPIError(fmt.Sprintf("user unauthorized for namespace %s", name), http.StatusForbidden)
+		response.Error(c, err)
+		c.Abort()
+		return false
+	}
+	return true
 }
 
 func authorizeUser(ctx context.Context, label, resource string, allowed []string) bool {
 	logger := requestctx.Logger(ctx).With("component", "authorizeUser")
 
-	// check if the user has permission on the requested resource
 	if resource == "" {
-		// empty resource always permitted
-		return true
+		return false
 	}
 
 	for _, ns := range allowed {
@@ -133,15 +150,18 @@ func authorizeUser(ctx context.Context, label, resource string, allowed []string
 	return false
 }
 
+func isNamespacesCollectionRequest(c *gin.Context) bool {
+	path := strings.TrimSuffix(c.Request.URL.Path, "/")
+	return strings.HasSuffix(path, "/namespaces")
+}
+
 func restrictedPath(ctx context.Context, path string) bool {
 	logger := requestctx.Logger(ctx).With("component", "unrestrictedPath")
 
-	// check if the requested path is restricted
 	if _, found := v1.AdminRoutes[path]; found {
 		logger.Infow("path is an admin route, user unauthorized", "path", path)
 		return true
 	}
 
-	// path is free to use
 	return false
 }
