@@ -915,6 +915,24 @@
         }
       }
     },
+    "/metrics/nodes": {
+      "get": {
+        "tags": [
+          "Metrics"
+        ],
+        "summary": "Return live node CPU and memory usage when the cluster Metrics API is available.",
+        "description": "The endpoint is restricted to admin users. If metrics-server is not installed, the response is successful with available=false and an empty item list.",
+        "operationId": "NodeMetrics",
+        "responses": {
+          "200": {
+            "$ref": "#/responses/NodeMetricsResponse"
+          },
+          "403": {
+            "$ref": "#/responses/ErrorResponse"
+          }
+        }
+      }
+    },
     "/namespacematches": {
       "get": {
         "tags": [
@@ -4997,6 +5015,54 @@
       },
       "x-go-package": "github.com/epinio/epinio/pkg/api/core/v1/models"
     },
+    "NodeMetric": {
+      "type": "object",
+      "title": "NodeMetric is one node's live usage from the Kubernetes Metrics API.",
+      "properties": {
+        "name": {
+          "type": "string",
+          "x-go-name": "Name"
+        },
+        "usage": {
+          "$ref": "#/definitions/NodeMetricUsage"
+        }
+      },
+      "x-go-package": "github.com/epinio/epinio/pkg/api/core/v1/models"
+    },
+    "NodeMetricUsage": {
+      "type": "object",
+      "title": "NodeMetricUsage is the current CPU and memory usage of one node.",
+      "properties": {
+        "cpu": {
+          "type": "string",
+          "description": "Values use Kubernetes quantity strings, for example \"250m\" and \"128974848\".",
+          "x-go-name": "CPU"
+        },
+        "memory": {
+          "type": "string",
+          "x-go-name": "Memory"
+        }
+      },
+      "x-go-package": "github.com/epinio/epinio/pkg/api/core/v1/models"
+    },
+    "NodeMetricsResponse": {
+      "type": "object",
+      "title": "NodeMetricsResponse is returned by GET /metrics/nodes.",
+      "properties": {
+        "available": {
+          "type": "boolean",
+          "x-go-name": "Available"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/NodeMetric"
+          },
+          "x-go-name": "Items"
+        }
+      },
+      "x-go-package": "github.com/epinio/epinio/pkg/api/core/v1/models"
+    },
     "NodeReport": {
       "type": "object",
       "title": "NodeReport represents a single node row in the report.",
@@ -5915,6 +5981,12 @@
       "description": "",
       "schema": {
         "$ref": "#/definitions/NamespaceList"
+      }
+    },
+    "NodeMetricsResponse": {
+      "description": "",
+      "schema": {
+        "$ref": "#/definitions/NodeMetricsResponse"
       }
     },
     "NodeReportResponse": {

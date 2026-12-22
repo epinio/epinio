@@ -71,6 +71,15 @@ var _ = Describe("Auth actions", func() {
 			Expect(appUpdateChart.Routes).To(ContainElement("AppUpdate"))
 		})
 
+		It("keeps node metrics on the support bundle action", func() {
+			_, err := auth.InitActions()
+			Expect(err).ToNot(HaveOccurred())
+
+			supportBundle, found := auth.ActionsMap["support_bundle"]
+			Expect(found).To(BeTrue())
+			Expect(supportBundle.Routes).To(ContainElement("NodeMetrics"))
+		})
+
 		It("keeps app_write as compatibility action", func() {
 			_, err := auth.InitActions()
 			Expect(err).ToNot(HaveOccurred())

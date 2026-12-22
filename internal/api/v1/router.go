@@ -31,6 +31,7 @@ import (
 	"github.com/epinio/epinio/internal/api/v1/gitconfig"
 	"github.com/epinio/epinio/internal/api/v1/gitproxy"
 	"github.com/epinio/epinio/internal/api/v1/namespace"
+	"github.com/epinio/epinio/internal/api/v1/nodemetrics"
 	"github.com/epinio/epinio/internal/api/v1/report"
 	"github.com/epinio/epinio/internal/api/v1/response"
 	"github.com/epinio/epinio/internal/api/v1/service"
@@ -101,12 +102,14 @@ func put(path string, h gin.HandlerFunc) routes.Route {
 var AdminRoutes map[string]struct{} = map[string]struct{}{
 	"/api/v1/support-bundle": {},
 	"/api/v1/report/nodes":   {},
+	"/api/v1/metrics/nodes":  {},
 }
 
 var Routes = routes.NamedRoutes{
 	"AuthToken": get("/authtoken", errorHandler(AuthToken)),
 
-	"NodeReport": get("/report/nodes", errorHandler(report.Nodes)),
+	"NodeReport":  get("/report/nodes", errorHandler(report.Nodes)),
+	"NodeMetrics": get("/metrics/nodes", errorHandler(nodemetrics.Nodes)),
 
 	// app controller files see application/*.go
 
