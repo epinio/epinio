@@ -12,13 +12,16 @@
 package gitproxy
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/epinio/epinio/helpers/kubernetes"
 	"github.com/epinio/epinio/internal/auth"
@@ -97,6 +100,15 @@ func Proxy(c *gin.Context, gitManager *gitbridge.Manager) apierror.APIErrors {
 		gitConfig = config
 	}
 
+	matchedConfiguredProvider := false
+	if gitConfig == nil {
+		var authErr error
+		matchedConfiguredProvider, authErr = authorizeProxyHost(proxyRequest.URL, gitManager)
+		if authErr != nil {
+			return apierror.NewBadRequestErrorf("invalid proxied URL: %s", authErr.Error())
+		}
+	}
+
 	// Apply the gitconfig credentials using the scheme the provider expects.
 	// GitHub accepts HTTP Basic (username + token); GitLab's REST API does not,
 	// it expects the token in the PRIVATE-TOKEN header.
@@ -111,7 +123,16 @@ func Proxy(c *gin.Context, gitManager *gitbridge.Manager) apierror.APIErrors {
 		}
 	}
 
-	client, err := getProxyClient(gitConfig)
+	client, err := getProxyClient(gitConfig, proxyClientPolicy{
+		// Without a gitconfig, never follow redirects: the initial URL may pass
+		// path/host checks while a later hop targets an internal address (SSRF).
+		denyRedirects: gitConfig == nil,
+		// SaaS / unknown-credential path must not reach RFC1918, loopback, or
+		// link-local (IMDS). Explicit gitconfig, or a host that matches an
+		// admin-configured provider, may legitimately be on a private network.
+		blockPrivateAndLoopback: gitConfig == nil && !matchedConfiguredProvider,
+		blockLinkLocal:          gitConfig == nil,
+	})
 	if err != nil {
 		return apierror.InternalError(err, "creating proxy client")
 	}
@@ -132,14 +153,30 @@ func ValidateURL(proxiedURL string) error {
 		return errors.Wrap(err, "parsing proxied URL")
 	}
 
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("unsupported URL scheme %q", u.Scheme)
+	}
+	if u.Hostname() == "" {
+		return fmt.Errorf("URL host is required")
+	}
+
 	// if the host is known (Github or Github Enterprise Cloud) just validate the path
 	// https://docs.github.com/en/enterprise-cloud@latest/rest/enterprise-admin
 	//
 	// GitHub Enterprise Cloud with data residency serves the same API from a
 	// per-tenant subdomain, api.<subdomain>.ghe.com, with the same bare paths as
 	// api.github.com (no /api/v3 prefix). .ghe.com is GitHub-operated.
-	if u.Host == "api.github.com" || isGHEComAPIHost(u.Host) {
+	if u.Hostname() == "api.github.com" || isGHEComAPIHost(u.Hostname()) {
 		return validateGithubURL(u.EscapedPath())
+	}
+
+	// gitlab.com SaaS uses /api/v4 like self-hosted GitLab.
+	if strings.EqualFold(u.Hostname(), "gitlab.com") {
+		if !strings.HasPrefix(u.Path, "/api/v4") {
+			return fmt.Errorf("unknown URL '%s'", proxiedURL)
+		}
+		path := strings.TrimPrefix(u.EscapedPath(), "/api/v4")
+		return validateGitlabURL(path)
 	}
 
 	// if the path starts with '/api/v3' we are assuming this to be a selfhosted Github Enterprise Server
@@ -159,10 +196,39 @@ func ValidateURL(proxiedURL string) error {
 	return fmt.Errorf("unknown URL '%s'", proxiedURL)
 }
 
+// authorizeProxyHost enforces the no-gitconfig host allowlist: public Git
+// API hosts, or a host that belongs to an admin-configured git provider.
+// Returns whether the host matched a configured provider (not merely SaaS).
+func authorizeProxyHost(rawURL string, gitManager *gitbridge.Manager) (matchedConfiguredProvider bool, err error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false, errors.Wrap(err, "parsing proxied URL")
+	}
+	host := u.Hostname()
+	if isAllowedPublicGitAPIHost(host) {
+		return false, nil
+	}
+	if gitManager != nil {
+		for _, cfg := range gitManager.Configurations {
+			if cfg.AllowsHost(rawURL) {
+				return true, nil
+			}
+		}
+	}
+	return false, fmt.Errorf("host %q is not an allowed git API host", host)
+}
+
+// isAllowedPublicGitAPIHost reports hosts that may be proxied without a gitconfig.
+func isAllowedPublicGitAPIHost(host string) bool {
+	host = strings.ToLower(host)
+	return host == "api.github.com" || host == "gitlab.com" || isGHEComAPIHost(host)
+}
+
 // isGHEComAPIHost reports whether host is a GitHub Enterprise Cloud data-residency
 // REST API host, i.e. api.<subdomain>.ghe.com. `.ghe.com` is a GitHub-operated
 // domain, so a token cannot be steered to an attacker-controlled host through it.
 func isGHEComAPIHost(host string) bool {
+	host = strings.ToLower(host)
 	return strings.HasPrefix(host, "api.") && strings.HasSuffix(host, ".ghe.com")
 }
 
@@ -301,12 +367,30 @@ func validateGitlabURL(path string) error {
 	return fmt.Errorf("invalid Gitlab URL '%s'", path)
 }
 
+// proxyClientPolicy controls SSRF-sensitive HTTP client behaviour.
+type proxyClientPolicy struct {
+	denyRedirects           bool
+	blockPrivateAndLoopback bool
+	blockLinkLocal          bool
+}
+
 // getProxyClient will create a *http.Client based on the provided *gitbridge.Configuration.
 // For example it will skip the SSL verification or load the provided certificates.
-func getProxyClient(gitConfig *gitbridge.Configuration) (*http.Client, error) {
+func getProxyClient(gitConfig *gitbridge.Configuration, policy proxyClientPolicy) (*http.Client, error) {
 	client := &http.Client{}
 
+	if policy.denyRedirects {
+		client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+			return errors.New("redirects are not followed without a gitconfig")
+		}
+	}
+
 	if gitConfig == nil {
+		if policy.blockPrivateAndLoopback || policy.blockLinkLocal {
+			transport := http.DefaultTransport.(*http.Transport).Clone()
+			transport.DialContext = safeDialContext(policy)
+			client.Transport = transport
+		}
 		return client, nil
 	}
 
@@ -350,6 +434,60 @@ func getProxyClient(gitConfig *gitbridge.Configuration) (*http.Client, error) {
 	client.Transport = transport
 
 	return client, nil
+}
+
+// safeDialContext resolves the host and refuses dials to addresses that must
+// not be reachable through gitproxy (SSRF). Checking at dial time closes the
+// DNS-rebinding gap between URL validation and connect.
+func safeDialContext(policy proxyClientPolicy) func(context.Context, string, string) (net.Conn, error) {
+	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("no addresses for host %q", host)
+		}
+
+		var lastErr error
+		for _, ip := range ips {
+			if ipBlockedForProxy(ip.IP, policy) {
+				lastErr = fmt.Errorf("refusing to proxy to blocked address %s", ip.IP)
+				continue
+			}
+			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
+			if err == nil {
+				return conn, nil
+			}
+			lastErr = err
+		}
+		if lastErr == nil {
+			lastErr = fmt.Errorf("refusing to proxy to blocked host %q", host)
+		}
+		return nil, lastErr
+	}
+}
+
+func ipBlockedForProxy(ip net.IP, policy proxyClientPolicy) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsUnspecified() {
+		return true
+	}
+	if policy.blockLinkLocal && (ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()) {
+		return true
+	}
+	if policy.blockPrivateAndLoopback && (ip.IsLoopback() || ip.IsPrivate()) {
+		return true
+	}
+	return false
 }
 
 // doRequest will execute the proxied request copying the response and the headers in the ResponseWriter

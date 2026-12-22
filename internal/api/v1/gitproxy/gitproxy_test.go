@@ -104,9 +104,12 @@ var _ = Describe("Gitproxy Endpoint", func() {
 			}))
 			defer srv.Close()
 
-			setupRequestBody(fmt.Sprintf(`{"url":"%s/api/v3/repos/epinio/epinio"}`, srv.URL))
+			gitConfig := "my-git-conf"
+			setupRequestBody(fmt.Sprintf(`{"url":"%s/api/v3/repos/epinio/epinio","gitconfig":"%s"}`, srv.URL, gitConfig))
 
-			gitManager := &gitbridge.Manager{Configurations: []gitbridge.Configuration{}}
+			gitManager := &gitbridge.Manager{Configurations: []gitbridge.Configuration{
+				{ID: gitConfig, Global: true, URL: srv.URL},
+			}}
 
 			errs := gitproxy.Proxy(c, gitManager)
 			Expect(errs).ToNot(HaveOccurred())
@@ -128,14 +131,66 @@ var _ = Describe("Gitproxy Endpoint", func() {
 			// what the server's CORS middleware sets before the handler runs
 			c.Header("Access-Control-Allow-Origin", "https://rancher.example.com")
 
-			setupRequestBody(fmt.Sprintf(`{"url":"%s/api/v3/repos/epinio/epinio"}`, srv.URL))
+			gitConfig := "my-git-conf"
+			setupRequestBody(fmt.Sprintf(`{"url":"%s/api/v3/repos/epinio/epinio","gitconfig":"%s"}`, srv.URL, gitConfig))
 
-			gitManager := &gitbridge.Manager{Configurations: []gitbridge.Configuration{}}
+			gitManager := &gitbridge.Manager{Configurations: []gitbridge.Configuration{
+				{ID: gitConfig, Global: true, URL: srv.URL},
+			}}
 
 			errs := gitproxy.Proxy(c, gitManager)
 			Expect(errs).ToNot(HaveOccurred())
 			Expect(w.Header().Values("Access-Control-Allow-Origin")).To(Equal([]string{"https://rancher.example.com"}))
 			Expect(w.Header().Get("X-Upstream")).To(Equal("kept"))
+		})
+
+		It("rejects arbitrary hosts that only look like git API paths", func() {
+			setupRequestBody(`{"url":"https://example.com/api/v4/projects"}`)
+
+			gitManager := &gitbridge.Manager{Configurations: []gitbridge.Configuration{}}
+
+			errs := gitproxy.Proxy(c, gitManager)
+			Expect(errs).To(HaveOccurred())
+			Expect(errs.FirstStatus()).To(Equal(http.StatusBadRequest))
+			Expect(errs.Errors()[0].Title).To(ContainSubstring("not an allowed git API host"))
+		})
+
+		It("rejects loopback targets without a gitconfig", func() {
+			setupRequestBody(`{"url":"http://127.0.0.1/api/v4/projects"}`)
+
+			gitManager := &gitbridge.Manager{Configurations: []gitbridge.Configuration{}}
+
+			errs := gitproxy.Proxy(c, gitManager)
+			Expect(errs).To(HaveOccurred())
+			Expect(errs.FirstStatus()).To(Equal(http.StatusBadRequest))
+		})
+
+		It("does not follow redirects when no gitconfig is provided", func() {
+			reachedAttacker := false
+			attacker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				reachedAttacker = true
+				w.WriteHeader(200)
+				fmt.Fprint(w, "ssrf")
+			}))
+			defer attacker.Close()
+
+			instance := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, attacker.URL+"/api/v4/projects", http.StatusFound)
+			}))
+			defer instance.Close()
+
+			// Host is allowlisted via a configured provider, but the request
+			// intentionally omits gitconfig so redirects must stay disabled.
+			setupRequestBody(fmt.Sprintf(`{"url":"%s/api/v4/projects"}`, instance.URL))
+
+			gitManager := &gitbridge.Manager{Configurations: []gitbridge.Configuration{
+				{ID: "configured", Global: true, URL: instance.URL, Provider: "gitlab_enterprise"},
+			}}
+
+			errs := gitproxy.Proxy(c, gitManager)
+			Expect(errs).To(HaveOccurred())
+			Expect(reachedAttacker).To(BeFalse())
+			Expect(w.Body.String()).NotTo(ContainSubstring("ssrf"))
 		})
 
 		It("fails for unkwnown URLs", func() {
@@ -238,6 +293,17 @@ var _ = Describe("Gitproxy Endpoint", func() {
 			// The ghe.com allowance must not open bare-path proxying to arbitrary hosts.
 			err := gitproxy.ValidateURL("https://api.evil.com/repos/USER/REPO")
 			Expect(err).To(HaveOccurred())
+		})
+
+		It("fails for unsupported URL schemes", func() {
+			err := gitproxy.ValidateURL("file:///api/v4/projects")
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("unsupported URL scheme"))
+		})
+
+		It("passes for gitlab.com SaaS whitelisted URLs", func() {
+			err := gitproxy.ValidateURL("https://gitlab.com/api/v4/projects")
+			Expect(err).ToNot(HaveOccurred())
 		})
 
 		It("fails for Gitlab Server non whitelisted URLs", func() {
@@ -377,8 +443,8 @@ var _ = Describe("Gitproxy Endpoint", func() {
 	})
 
 	When("proxying the request to HTTPS server", func() {
-		When("no gitconfig is provided", func() {
-			It("fails for unknown authority", func() {
+		When("no gitconfig is provided for a non-public host", func() {
+			It("rejects the host before dialing", func() {
 				srv := httptest.NewTLSServer(nil)
 				defer srv.Close()
 
@@ -388,6 +454,8 @@ var _ = Describe("Gitproxy Endpoint", func() {
 
 				errs := gitproxy.Proxy(c, gitManager)
 				Expect(errs).To(HaveOccurred())
+				Expect(errs.FirstStatus()).To(Equal(http.StatusBadRequest))
+				Expect(errs.Errors()[0].Title).To(ContainSubstring("not an allowed git API host"))
 			})
 		})
 
