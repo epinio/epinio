@@ -29,6 +29,7 @@ var _ = Describe("Authorization Middleware", func() {
 	var c *gin.Context
 	var ctx context.Context
 	var w *httptest.ResponseRecorder
+	var method string
 	var url string
 
 	BeforeEach(func() {
@@ -36,6 +37,7 @@ var _ = Describe("Authorization Middleware", func() {
 		w = httptest.NewRecorder()
 		c, _ = gin.CreateTestContext(w)
 		ctx = context.Background()
+		method = http.MethodGet
 		url = "http://url.com/endpoint"
 
 		err := v1.InitAuth()
@@ -43,7 +45,7 @@ var _ = Describe("Authorization Middleware", func() {
 	})
 
 	JustBeforeEach(func() {
-		req, err := http.NewRequest(http.MethodGet, url, nil)
+		req, err := http.NewRequest(method, url, nil)
 		Expect(err).ToNot(HaveOccurred())
 		c.Request = req.Clone(ctx)
 	})
@@ -100,6 +102,107 @@ var _ = Describe("Authorization Middleware", func() {
 
 				middleware.NamespaceAuthorization(c)
 				Expect(w.Code).To(Equal(http.StatusOK))
+			})
+		})
+
+		// namespaces[] must not replace :namespace authorization.
+		When("path and namespaces[] query disagree", func() {
+			BeforeEach(func() {
+				url = "http://url.com/namespaces/another-workspace/applications?namespaces[]=workspace"
+			})
+
+			It("denies when path namespace is unauthorized even if query is allowed", func() {
+				c.Params = []gin.Param{{Key: "namespace", Value: "another-workspace"}}
+
+				middleware.NamespaceAuthorization(c)
+				Expect(w.Code).To(Equal(http.StatusForbidden))
+			})
+		})
+
+		When("path is allowed but namespaces[] includes an unauthorized namespace", func() {
+			BeforeEach(func() {
+				url = "http://url.com/namespaces/workspace/applications?namespaces[]=another-workspace"
+			})
+
+			It("denies access", func() {
+				c.Params = []gin.Param{{Key: "namespace", Value: "workspace"}}
+
+				middleware.NamespaceAuthorization(c)
+				Expect(w.Code).To(Equal(http.StatusForbidden))
+			})
+		})
+
+		When("path and namespaces[] both name an allowed namespace", func() {
+			BeforeEach(func() {
+				url = "http://url.com/namespaces/workspace/applications?namespaces[]=workspace"
+			})
+
+			It("allows access", func() {
+				c.Params = []gin.Param{{Key: "namespace", Value: "workspace"}}
+
+				middleware.NamespaceAuthorization(c)
+				Expect(w.Code).To(Equal(http.StatusOK))
+			})
+		})
+
+		When("only namespaces[] is present like NamespaceBatchDelete", func() {
+			BeforeEach(func() {
+				method = http.MethodDelete
+			})
+
+			When("query has an authorized namespace", func() {
+				BeforeEach(func() {
+					url = "http://url.com/api/v1/namespaces?namespaces[]=workspace"
+				})
+
+				It("allows access", func() {
+					middleware.NamespaceAuthorization(c)
+					Expect(w.Code).To(Equal(http.StatusOK))
+				})
+			})
+
+			When("query has an unauthorized namespace", func() {
+				BeforeEach(func() {
+					url = "http://url.com/api/v1/namespaces?namespaces[]=another-workspace"
+				})
+
+				It("denies access", func() {
+					middleware.NamespaceAuthorization(c)
+					Expect(w.Code).To(Equal(http.StatusForbidden))
+				})
+			})
+
+			When("query mixes authorized and unauthorized namespaces", func() {
+				BeforeEach(func() {
+					url = "http://url.com/api/v1/namespaces?namespaces[]=workspace&namespaces[]=another-workspace"
+				})
+
+				It("denies access", func() {
+					middleware.NamespaceAuthorization(c)
+					Expect(w.Code).To(Equal(http.StatusForbidden))
+				})
+			})
+
+			When("query has an empty namespaces[] value", func() {
+				BeforeEach(func() {
+					url = "http://url.com/api/v1/namespaces?namespaces[]="
+				})
+
+				It("rejects the request", func() {
+					middleware.NamespaceAuthorization(c)
+					Expect(w.Code).To(Equal(http.StatusBadRequest))
+				})
+			})
+
+			When("DELETE /namespaces has no target list", func() {
+				BeforeEach(func() {
+					url = "http://url.com/api/v1/namespaces"
+				})
+
+				It("rejects the request", func() {
+					middleware.NamespaceAuthorization(c)
+					Expect(w.Code).To(Equal(http.StatusBadRequest))
+				})
 			})
 		})
 	})

@@ -33,17 +33,32 @@ import (
 	"github.com/epinio/epinio/pkg/api/core/v1/models"
 )
 
+// requestNamespaces returns the namespaces this delete acts on:
+// namespaces[] when provided, otherwise the :namespace path value when set.
+func requestNamespaces(c *gin.Context) []string {
+	if query, found := c.GetQueryArray("namespaces[]"); found {
+		return append([]string(nil), query...)
+	}
+	if ns := c.Param("namespace"); ns != "" {
+		return []string{ns}
+	}
+	return nil
+}
+
 // Delete handles the API endpoint /namespaces/:namespace (DELETE).
 // It destroys the namespace specified by its name.
 // This includes all the applications and configurations in it.
 func Delete(c *gin.Context) apierror.APIErrors {
 	ctx := c.Request.Context()
-	namespaceName := c.Param("namespace")
 
-	var namespaceNames []string
-	namespaceNames, found := c.GetQueryArray("namespaces[]")
-	if !found {
-		namespaceNames = append(namespaceNames, namespaceName)
+	namespaceNames := requestNamespaces(c)
+	if len(namespaceNames) == 0 {
+		return apierror.NewBadRequestError("namespace name required")
+	}
+	for _, namespace := range namespaceNames {
+		if namespace == "" {
+			return apierror.NewBadRequestError("namespace name may not be empty")
+		}
 	}
 
 	cluster, err := kubernetes.GetCluster(ctx)
@@ -96,6 +111,10 @@ func Delete(c *gin.Context) apierror.APIErrors {
 
 // deleteApps removes the application and its resources
 func deleteApps(ctx context.Context, cluster *kubernetes.Cluster, namespace string) error {
+	if namespace == "" {
+		return errors.New("namespace name may not be empty")
+	}
+
 	appRefs, err := application.ListAppRefs(ctx, cluster, namespace)
 	if err != nil {
 		return err
@@ -149,6 +168,10 @@ func deleteApps(ctx context.Context, cluster *kubernetes.Cluster, namespace stri
 
 // deleteServices removes all provisioned services when a Namespace is deleted
 func deleteServices(ctx context.Context, cluster *kubernetes.Cluster, namespace string) error {
+	if namespace == "" {
+		return errors.New("namespace name may not be empty")
+	}
+
 	kubeServiceClient, err := services.NewKubernetesServiceClient(cluster)
 	if err != nil {
 		return apierror.InternalError(err)
